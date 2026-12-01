@@ -1,6 +1,6 @@
 // background.js - Service Worker xử lý dịch ngầm từ phím tắt & Proxy/Controller cho VieNeu-TTS
 
-importScripts('glossary-utils.js', 'url-validator.js', 'tts-icon-describer.js');
+importScripts('glossary-utils.js', 'url-validator.js', 'tts-icon-describer.js', 'export-profiler.js');
 
 const VIENEU_NATIVE_HOST = 'com.stv.vieneu_host';
 const DEFAULT_VIENEU_URL = 'http://127.0.0.1:8000';
@@ -341,6 +341,95 @@ const exportVerificationTabs = new Map(); // exportSessionId -> { verifyTabId, o
 const EXPORT_RAW_CACHE_MAX = 60;
 const AJAX_HOST_CACHE_MAX = 100;
 const DEFAULT_EXPORT_FETCH_PACE = 'natural';
+const LAST_EXPORT_TRACE_STORAGE_KEY = 'stv_last_export_trace';
+const exportTraceSessions = new Map(); // exportSessionId -> recorder
+const activeExportSessionByTab = new Map(); // tabId -> exportSessionId
+const preloadChapterHints = new Map(); // preloadId -> chapterNumber
+let lastCompletedExportTrace = null;
+
+function getExportProfiler() {
+    return globalThis.STV_ExportProfiler || null;
+}
+
+function getPerfNow() {
+    const profiler = getExportProfiler();
+    if (profiler && typeof profiler.nowPerf === 'function') {
+        return profiler.nowPerf();
+    }
+    if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+        return performance.now();
+    }
+    return Date.now();
+}
+
+function roundTraceMs(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num) || num < 0) return 0;
+    return Math.round(num * 100) / 100;
+}
+
+function extractSseReasoningDelta(parsed) {
+    const choiceDelta = parsed?.choices?.[0]?.delta;
+    if (!choiceDelta || typeof choiceDelta !== 'object') return '';
+    if (typeof choiceDelta.reasoning_content === 'string') return choiceDelta.reasoning_content;
+    if (typeof choiceDelta.reasoning === 'string') return choiceDelta.reasoning;
+    if (Array.isArray(choiceDelta.reasoning_details)) {
+        let acc = '';
+        for (const item of choiceDelta.reasoning_details) {
+            if (typeof item === 'string') acc += item;
+            else if (item && typeof item.text === 'string') acc += item.text;
+            else if (item && typeof item.summary === 'string') acc += item.summary;
+        }
+        return acc;
+    }
+    return '';
+}
+
+function getOrCreateBgTraceRecorder(sessionId, meta = {}) {
+    const profiler = getExportProfiler();
+    const sid = String(sessionId || '').trim();
+    if (!profiler || !sid) return null;
+    let rec = exportTraceSessions.get(sid);
+    if (!rec) {
+        rec = profiler.createSessionRecorder(sid, 'background', meta);
+        exportTraceSessions.set(sid, rec);
+        if (exportTraceSessions.size > 5) {
+            const oldestKey = exportTraceSessions.keys().next().value;
+            if (oldestKey && oldestKey !== sid) {
+                exportTraceSessions.delete(oldestKey);
+            }
+        }
+    } else if (meta && typeof meta === 'object') {
+        rec.setMeta(meta);
+    }
+    return rec;
+}
+
+function resolveBgTraceRecorder(sessionId, tabId = null) {
+    const sid = String(sessionId || '').trim();
+    if (sid && exportTraceSessions.has(sid)) {
+        return exportTraceSessions.get(sid);
+    }
+    if (tabId != null && activeExportSessionByTab.has(tabId)) {
+        const mappedSid = activeExportSessionByTab.get(tabId);
+        if (mappedSid && exportTraceSessions.has(mappedSid)) {
+            return exportTraceSessions.get(mappedSid);
+        }
+    }
+    return null;
+}
+
+function bgStartSpan(sessionId, tabId, stage, name, meta = {}) {
+    const rec = resolveBgTraceRecorder(sessionId, tabId);
+    if (!rec) return null;
+    return rec.startSpan(stage, name, meta);
+}
+
+function bgRecordEvent(sessionId, tabId, stage, name, meta = {}) {
+    const rec = resolveBgTraceRecorder(sessionId, tabId);
+    if (!rec) return null;
+    return rec.event(stage, name, meta);
+}
 
 function normalizeExportFetchPace(raw) {
     const val = String(raw || '').trim().toLowerCase();
@@ -780,7 +869,7 @@ async function extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, tim
 }
 
 /** Fetch target chapter HTML (with AJAX hidden-iframe fallback & host deduplication) and validate SSRF redirects. */
-async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '') {
+async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '', traceCtx = null) {
     const targetHost = getHostKeyFromUrl(targetUrl);
     const selectorKey = targetHost ? `stv_selector_${targetHost}` : '';
     const selData = (selectorKey && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local)
@@ -790,12 +879,25 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
 
     // Fast path for known AJAX-only hosts (like STV) on same-origin tabs: skip redundant HTML fetch
     if (targetHost && isAjaxOnlyHost(targetHost) && isSameOriginUrl(senderUrl, targetUrl)) {
+        const tIframeFast = getPerfNow();
         const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000);
+        if (traceCtx) {
+            traceCtx.method = 'ajax_fast_iframe';
+            traceCtx.iframeExtractMs = roundTraceMs(getPerfNow() - tIframeFast);
+        }
         if (signal?.aborted) throw new Error('AbortError');
         if (iframeExtracted?.captchaRequired) {
+            if (traceCtx) {
+                traceCtx.captchaRequired = true;
+                traceCtx.captchaReason = iframeExtracted.reason || 'captcha_iframe';
+            }
             throw createCaptchaRequiredError(targetUrl, iframeExtracted.reason || 'captcha_iframe');
         }
         if (iframeExtracted && iframeExtracted.ok && Array.isArray(iframeExtracted.chunks) && iframeExtracted.chunks.length > 0) {
+            if (traceCtx) {
+                traceCtx.chunksCount = iframeExtracted.chunks.length;
+                traceCtx.rawChars = iframeExtracted.chunks.join('\n').length;
+            }
             return {
                 origChunks: iframeExtracted.chunks,
                 nextUrl: iframeExtracted.nextUrl || null,
@@ -807,11 +909,15 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
         }
     }
 
+    const tHttpStart = getPerfNow();
     const htmlRes = await fetch(targetUrl, {
         method: 'GET',
         credentials: 'include',
         signal
     });
+    if (traceCtx) {
+        traceCtx.httpStatus = htmlRes.status || 0;
+    }
     if (htmlRes.url && htmlRes.url !== targetUrl) {
         const validator = globalThis.STV_UrlValidator || globalThis;
         if (typeof validator.isSafePreloadTarget === 'function') {
@@ -823,6 +929,11 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
     }
     const cfMitigated = String(htmlRes.headers?.get?.('cf-mitigated') || '').toLowerCase();
     if (cfMitigated === 'challenge') {
+        if (traceCtx) {
+            traceCtx.httpFetchMs = roundTraceMs(getPerfNow() - tHttpStart);
+            traceCtx.captchaRequired = true;
+            traceCtx.captchaReason = `cloudflare_http_${htmlRes.status || 403}`;
+        }
         throw createCaptchaRequiredError(targetUrl, `cloudflare_http_${htmlRes.status || 403}`);
     }
     if (!htmlRes.ok) {
@@ -830,25 +941,55 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
             let errBody = '';
             try { errBody = await htmlRes.text(); } catch {}
             if (isCloudflareOrCaptchaHtml(errBody)) {
+                if (traceCtx) {
+                    traceCtx.httpFetchMs = roundTraceMs(getPerfNow() - tHttpStart);
+                    traceCtx.captchaRequired = true;
+                    traceCtx.captchaReason = `cloudflare_http_${htmlRes.status}`;
+                }
                 throw createCaptchaRequiredError(targetUrl, `cloudflare_http_${htmlRes.status}`);
             }
+        }
+        if (traceCtx) {
+            traceCtx.httpFetchMs = roundTraceMs(getPerfNow() - tHttpStart);
         }
         throw new Error(`Không tải được trang sau (HTTP ${htmlRes.status})`);
     }
     const buf = await htmlRes.arrayBuffer();
+    if (traceCtx) {
+        traceCtx.httpFetchMs = roundTraceMs(getPerfNow() - tHttpStart);
+        traceCtx.htmlBytes = buf.byteLength || 0;
+    }
     const html = decodeHtmlBuffer(buf, htmlRes.headers.get('content-type') || '');
 
+    const tHtmlExt = getPerfNow();
     let extracted = await extractChunksFromPreloadedHtml(tabId, html, targetUrl, savedSelector);
+    if (traceCtx) {
+        traceCtx.htmlExtractMs = roundTraceMs(getPerfNow() - tHtmlExt);
+        traceCtx.method = 'http_fetch';
+    }
     if (signal?.aborted) throw new Error('AbortError');
 
     if (extracted?.captchaRequired) {
+        if (traceCtx) {
+            traceCtx.captchaRequired = true;
+            traceCtx.captchaReason = extracted.reason || 'captcha_html';
+        }
         throw createCaptchaRequiredError(targetUrl, extracted.reason || 'captcha_html');
     }
 
     if (!extracted || !extracted.ok || !Array.isArray(extracted.chunks) || extracted.chunks.length === 0) {
+        const tIframeFb = getPerfNow();
         const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000);
+        if (traceCtx) {
+            traceCtx.method = 'http_plus_iframe_fallback';
+            traceCtx.iframeExtractMs = roundTraceMs(getPerfNow() - tIframeFb);
+        }
         if (signal?.aborted) throw new Error('AbortError');
         if (iframeExtracted?.captchaRequired) {
+            if (traceCtx) {
+                traceCtx.captchaRequired = true;
+                traceCtx.captchaReason = iframeExtracted.reason || 'captcha_iframe';
+            }
             throw createCaptchaRequiredError(targetUrl, iframeExtracted.reason || 'captcha_iframe');
         }
         extracted = iframeExtracted;
@@ -857,9 +998,18 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
         }
     } else if (!extracted.nextUrl && extracted.pendingNextUrl) {
         try {
+            const tIframePending = getPerfNow();
             const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000);
+            if (traceCtx) {
+                traceCtx.method = 'http_plus_pending_next_iframe';
+                traceCtx.iframeExtractMs = roundTraceMs(getPerfNow() - tIframePending);
+            }
             if (signal?.aborted) throw new Error('AbortError');
             if (iframeExtracted?.captchaRequired) {
+                if (traceCtx) {
+                    traceCtx.captchaRequired = true;
+                    traceCtx.captchaReason = iframeExtracted.reason || 'captcha_iframe';
+                }
                 throw createCaptchaRequiredError(targetUrl, iframeExtracted.reason || 'captcha_iframe');
             }
             if (iframeExtracted && iframeExtracted.ok && Array.isArray(iframeExtracted.chunks) && iframeExtracted.chunks.length > 0) {
@@ -874,9 +1024,18 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
 
     if (!extracted || !extracted.ok || !Array.isArray(extracted.chunks) || extracted.chunks.length === 0) {
         if (extracted?.captchaRequired) {
+            if (traceCtx) {
+                traceCtx.captchaRequired = true;
+                traceCtx.captchaReason = extracted.reason || 'captcha_required';
+            }
             throw createCaptchaRequiredError(targetUrl, extracted.reason || 'captcha_required');
         }
         throw new Error(extracted?.error || extracted?.reason || 'Không trích xuất được nội dung chương tiếp theo');
+    }
+
+    if (traceCtx) {
+        traceCtx.chunksCount = extracted.chunks.length;
+        traceCtx.rawChars = extracted.chunks.join('\n').length;
     }
 
     return {
@@ -989,27 +1148,66 @@ async function fetchLlmChatCompletion(endpoint, {
     signal,
     timeoutMs = 0,
     retryRateLimit = false,
-    onRateLimit = null
+    onRateLimit = null,
+    onMetrics = null
 } = {}) {
     const cacheKey = getLlmReasoningCacheKey(endpoint, payload?.model);
     let currentMode = llmReasoningModeCache.get(cacheKey) || 'disable';
+    const initialMode = currentMode;
+    const profiler = getExportProfiler();
+    const retryStats = { retries: 0, waitMs: 0 };
+    let attempts = 0;
+    let fallbackCount = 0;
+    let fallbackMs = 0;
+    let lastReqBodyBytes = 0;
+    let lastTtfbMs = 0;
+
+    const emitMetrics = (res) => {
+        if (typeof onMetrics !== 'function') return;
+        try {
+            const effectiveReasoning = currentMode === 'disable'
+                ? (isOpenRouterEndpoint(endpoint) ? 'disabled' : 'medium')
+                : currentMode;
+            onMetrics({
+                endpointOrigin: profiler ? profiler.sanitizeUrl(endpoint) : '',
+                model: payload?.model || '',
+                initialMode,
+                finalMode: currentMode,
+                reasoningMode: effectiveReasoning,
+                attempts,
+                fallbackCount,
+                fallbackMs: roundTraceMs(fallbackMs),
+                rateLimitRetries: retryStats.retries,
+                rateLimitWaitMs: roundTraceMs(retryStats.waitMs),
+                httpStatus: res?.status || 0,
+                ttfbMs: roundTraceMs(lastTtfbMs),
+                reqBodyBytes: lastReqBodyBytes
+            });
+        } catch {}
+    };
 
     for (let attempt = 0; attempt < 3; attempt++) {
+        attempts += 1;
+        const bodyStr = JSON.stringify(buildLlmChatRequestBody(endpoint, payload, currentMode));
+        lastReqBodyBytes = bodyStr.length;
         const reqInit = {
             method: 'POST',
             headers,
-            body: JSON.stringify(buildLlmChatRequestBody(endpoint, payload, currentMode))
+            body: bodyStr
         };
+        const tAttemptStart = getPerfNow();
         let res;
         if (retryRateLimit) {
-            res = await fetchAiWithRateLimitRetry(endpoint, reqInit, signal, onRateLimit);
+            res = await fetchAiWithRateLimitRetry(endpoint, reqInit, signal, onRateLimit, retryStats);
         } else if (timeoutMs > 0) {
             res = await fetchWithTimeout(endpoint, reqInit, timeoutMs);
         } else {
             res = await fetch(endpoint, signal ? { ...reqInit, signal } : reqInit);
         }
+        lastTtfbMs = roundTraceMs(getPerfNow() - tAttemptStart);
 
         if (res.ok || (res.status !== 400 && res.status !== 422) || currentMode === 'omit') {
+            emitMetrics(res);
             return res;
         }
 
@@ -1019,9 +1217,12 @@ async function fetchLlmChatCompletion(endpoint, {
         } catch {}
         const rejection = classifyReasoningRejection(errText);
         if (!rejection) {
+            emitMetrics(res);
             return res;
         }
 
+        fallbackCount += 1;
+        fallbackMs += lastTtfbMs;
         const nextMode = currentMode === 'disable'
             ? (rejection === 'low' ? 'low' : 'omit')
             : 'omit';
@@ -1030,7 +1231,7 @@ async function fetchLlmChatCompletion(endpoint, {
     }
 }
 
-async function fetchAiWithRateLimitRetry(endpoint, fetchInit, signal, onRateLimit) {
+async function fetchAiWithRateLimitRetry(endpoint, fetchInit, signal, onRateLimit, retryStats = null) {
     const retryableStatuses = new Set([429, 502, 503, 529]);
     const backoffs = [2000, 5000];
     let lastRes = null;
@@ -1055,6 +1256,10 @@ async function fetchAiWithRateLimitRetry(endpoint, fetchInit, signal, onRateLimi
                 waitMs = Math.min(12000, Math.max(500, Math.round(parsedSec * 1000)));
             }
         }
+        if (retryStats) {
+            retryStats.retries += 1;
+            retryStats.waitMs += waitMs;
+        }
         try { await res.body?.cancel?.(); } catch {}
         await abortableDelay(waitMs, signal);
     }
@@ -1067,6 +1272,14 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
     const exportSessionId = String(options?.exportSessionId || '');
     const senderUrl = String(options?.senderUrl || '');
     const preloadId = makePreloadId(tabId, targetUrl);
+    const parsedChapterHint = Number(options?.chapter);
+    const hintedChapter = Number.isInteger(parsedChapterHint) && parsedChapterHint >= 1
+        ? parsedChapterHint
+        : (preloadChapterHints.get(preloadId) ?? null);
+    if (hintedChapter != null) {
+        preloadChapterHints.set(preloadId, hintedChapter);
+    }
+
     const existing = preloadedChapters.get(preloadId);
     if (existing && existing.mode === normalizedMode && (existing.status === 'fetching' || existing.status === 'translating' || existing.status === 'ready')) {
         if (exportSessionId && !existing.exportSessionId) existing.exportSessionId = exportSessionId;
@@ -1083,6 +1296,7 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
         targetUrl,
         mode: normalizedMode,
         exportSessionId,
+        chapter: hintedChapter,
         status: 'fetching',
         rateLimited: false,
         captchaRequired: false,
@@ -1104,6 +1318,66 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
 
     (async () => {
         let activeEndpoint = '';
+        const span = exportSessionId
+            ? bgStartSpan(exportSessionId, tabId, 'bg_preload_chapter', 'Preload & translate chapter', {
+                chapter: entry.chapter,
+                url: targetUrl,
+                mode: normalizedMode
+            })
+            : null;
+        let llmMetrics = null;
+        let llmFetchStartedAt = null;
+        let firstSseAt = null;
+        let firstContentAt = null;
+        let firstReasoningAt = null;
+        let reasoningChars = 0;
+        let deltaChunks = 0;
+        let usage = null;
+        let rawFetchMs = 0;
+        let rawCacheHit = false;
+        let promptBuildMs = 0;
+        let dnrSyncMs = 0;
+        let llmStreamMs = 0;
+        let llmTotalMs = 0;
+        let glossarySaveMs = 0;
+        let sessionSaveMs = 0;
+        let inputChars = 0;
+        let matchedGlossaryTerms = 0;
+
+        const buildSpanExtra = () => {
+            const llmFirstSseMs = (llmFetchStartedAt != null && firstSseAt != null)
+                ? roundTraceMs(firstSseAt - llmFetchStartedAt)
+                : 0;
+            const llmTtftMs = (llmFetchStartedAt != null && firstContentAt != null)
+                ? roundTraceMs(firstContentAt - llmFetchStartedAt)
+                : 0;
+            const llmReasoningWaitMs = (reasoningChars > 0 && firstContentAt != null)
+                ? roundTraceMs(Math.max(0, firstContentAt - (firstReasoningAt ?? llmFetchStartedAt ?? firstContentAt)))
+                : (reasoningChars > 0 && firstReasoningAt != null
+                    ? roundTraceMs(Math.max(0, getPerfNow() - firstReasoningAt))
+                    : 0);
+            return {
+                rawCacheHit,
+                rawFetchMs,
+                promptBuildMs,
+                inputChars,
+                matchedGlossaryTerms,
+                dnrSyncMs,
+                ...(llmMetrics || {}),
+                llmFirstSseMs,
+                llmTtftMs,
+                llmReasoningWaitMs,
+                llmReasoningChars: reasoningChars,
+                llmStreamMs,
+                llmTotalMs,
+                outputChars: entry.fullText ? entry.fullText.length : 0,
+                deltaChunks,
+                ...(usage ? { usage } : {}),
+                glossarySaveMs,
+                sessionSaveMs
+            };
+        };
+
         try {
             const cachedRaw = exportRawCache.get(preloadId);
             const isCachedFresh = Boolean(
@@ -1112,18 +1386,34 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
                 cachedRaw.origChunks.length > 0 &&
                 (Date.now() - (cachedRaw.createdAt || 0) <= PRELOAD_MAX_AGE_MS)
             );
+            rawCacheHit = isCachedFresh;
+            const tRawStart = getPerfNow();
+            const rawTraceCtx = isCachedFresh ? null : {};
             const rawChapter = isCachedFresh
                 ? cachedRaw
-                : await fetchAndExtractChapterRaw(tabId, targetUrl, entry.abortController.signal, senderUrl);
-            if (entry.abortController.signal.aborted) return;
+                : await fetchAndExtractChapterRaw(tabId, targetUrl, entry.abortController.signal, senderUrl, rawTraceCtx);
+            rawFetchMs = roundTraceMs(getPerfNow() - tRawStart);
+            if (span && rawTraceCtx && Object.keys(rawTraceCtx).length > 0) {
+                span.setMeta({ rawMethod: rawTraceCtx.method || '', rawHttpStatus: rawTraceCtx.httpStatus || 0 });
+            }
+            if (entry.abortController.signal.aborted) {
+                if (span) span.end({ ...buildSpanExtra(), aborted: true });
+                return;
+            }
 
             entry.origChunks = rawChapter.origChunks;
             entry.nextNextUrl = rawChapter.nextUrl || null;
 
             if (normalizedMode === 'tts_only') {
-                if (entry.abortController.signal.aborted) return;
+                if (entry.abortController.signal.aborted) {
+                    if (span) span.end({ ...buildSpanExtra(), aborted: true });
+                    return;
+                }
                 entry.status = 'ready';
+                const tSess = getPerfNow();
                 await savePreloadEntryToSession(entry);
+                sessionSaveMs = roundTraceMs(getPerfNow() - tSess);
+                if (span) span.end(buildSpanExtra());
                 broadcastPreloadEvent(entry, {
                     type: 'delta',
                     fullText: '',
@@ -1155,15 +1445,19 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
             const glossaryData = await chrome.storage.local.get([glossaryKey]);
             const glossary = glossaryData[glossaryKey] || {};
 
+            const tPromptStart = getPerfNow();
             const pureTextForAPI = rawChapter.origChunks.join('\n');
+            inputChars = pureTextForAPI.length;
             const sentGlossary = (globalThis.STV_GlossaryUtils && typeof globalThis.STV_GlossaryUtils.findMatchingGlossaryTerms === 'function')
                 ? globalThis.STV_GlossaryUtils.findMatchingGlossaryTerms(pureTextForAPI, glossary)
                 : {};
+            matchedGlossaryTerms = Object.keys(sentGlossary).length;
             const { finalSystemPrompt, userMessage } = globalThis.STV_GlossaryUtils.buildTranslationPromptPayload(
                 pureTextForAPI,
                 config.prompt,
                 glossary
             );
+            promptBuildMs = roundTraceMs(getPerfNow() - tPromptStart);
 
             entry.pureTextForAPI = pureTextForAPI;
             entry.finalSystemPrompt = finalSystemPrompt;
@@ -1177,8 +1471,11 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
                 console.log("=== [Preload] SYSTEM PROMPT ===\n\n" + finalSystemPrompt);
             }
 
+            const tDnrStart = getPerfNow();
             await syncApiOriginStripRule(endpoint);
+            dnrSyncMs = roundTraceMs(getPerfNow() - tDnrStart);
 
+            llmFetchStartedAt = getPerfNow();
             const aiRes = await fetchLlmChatCompletion(endpoint, {
                 headers: {
                     'Content-Type': 'application/json',
@@ -1197,7 +1494,8 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
                 retryRateLimit: true,
                 onRateLimit: () => {
                     entry.rateLimited = true;
-                }
+                },
+                onMetrics: (m) => { llmMetrics = m; }
             });
 
             if (!aiRes.ok) {
@@ -1233,9 +1531,24 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
                 if (parsed && parsed.error) {
                     throw new Error(parsed.error.message || 'Lỗi nội bộ từ API');
                 }
+                if (parsed && parsed.usage && typeof parsed.usage === 'object') {
+                    usage = parsed.usage;
+                }
+
+                const nowSse = getPerfNow();
+                if (firstSseAt === null) {
+                    firstSseAt = nowSse;
+                }
+                const reasoningDelta = extractSseReasoningDelta(parsed);
+                if (reasoningDelta) {
+                    if (firstReasoningAt === null) firstReasoningAt = nowSse;
+                    reasoningChars += reasoningDelta.length;
+                }
 
                 const delta = parsed?.choices?.[0]?.delta?.content;
                 if (delta != null && delta !== '') {
+                    if (firstContentAt === null) firstContentAt = nowSse;
+                    deltaChunks += 1;
                     entry.fullText += delta;
                     return true;
                 }
@@ -1276,12 +1589,21 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
                 }
             }
 
-            if (entry.abortController.signal.aborted) return;
+            const streamEndedAt = getPerfNow();
+            llmTotalMs = llmFetchStartedAt != null ? roundTraceMs(streamEndedAt - llmFetchStartedAt) : 0;
+            const streamAnchor = firstContentAt ?? firstSseAt ?? llmFetchStartedAt;
+            llmStreamMs = streamAnchor != null ? roundTraceMs(streamEndedAt - streamAnchor) : 0;
+
+            if (entry.abortController.signal.aborted) {
+                if (span) span.end({ ...buildSpanExtra(), aborted: true });
+                return;
+            }
 
             if (config.stvDebugLog) {
                 console.log("=== [Preload] KẾT QUẢ AI TRẢ VỀ ===\n\n", entry.fullText);
             }
 
+            const tGlossStart = getPerfNow();
             try {
                 const glossaryRes = await saveGlossaryTermsFromBackground(entry.fullText, activeProfile);
                 const aiReturned = (globalThis.STV_GlossaryUtils && typeof globalThis.STV_GlossaryUtils.extractGlossaryTermsFromFullText === 'function')
@@ -1301,10 +1623,17 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
             } catch (e) {
                 console.warn('[STV Background] Lỗi lưu glossary preload:', e);
             }
+            glossarySaveMs = roundTraceMs(getPerfNow() - tGlossStart);
 
-            if (entry.abortController.signal.aborted) return;
+            if (entry.abortController.signal.aborted) {
+                if (span) span.end({ ...buildSpanExtra(), aborted: true });
+                return;
+            }
             entry.status = 'ready';
+            const tSessionSave = getPerfNow();
             await savePreloadEntryToSession(entry);
+            sessionSaveMs = roundTraceMs(getPerfNow() - tSessionSave);
+            if (span) span.end(buildSpanExtra());
             broadcastPreloadEvent(entry, {
                 type: 'delta',
                 fullText: entry.fullText,
@@ -1322,6 +1651,7 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
         } catch (err) {
             if (entry.abortController.signal.aborted) {
                 entry.status = 'aborted';
+                if (span) span.end({ ...buildSpanExtra(), aborted: true });
                 return;
             }
             let errMsg = err?.message || String(err);
@@ -1332,6 +1662,13 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
             entry.error = errMsg;
             entry.captchaRequired = Boolean(err?.captchaRequired);
             entry.captchaReason = err?.reason || '';
+            if (span) {
+                span.fail(errMsg, {
+                    ...buildSpanExtra(),
+                    captchaRequired: entry.captchaRequired,
+                    rateLimited: Boolean(entry.rateLimited)
+                });
+            }
             broadcastPreloadEvent(entry, {
                 type: 'error',
                 error: entry.error,
@@ -2042,6 +2379,127 @@ function safePortPost(port, msg) {
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     if (!request || !request.action) return false;
+    if (request.action === 'export_trace_start') {
+        const exportSessionId = String(request.exportSessionId || '').trim();
+        if (!exportSessionId) {
+            sendResponse({ ok: false, error: 'Missing exportSessionId' });
+            return false;
+        }
+        const tabId = sender?.tab?.id;
+        if (tabId != null) {
+            activeExportSessionByTab.set(tabId, exportSessionId);
+        }
+        const profiler = getExportProfiler();
+        if (!profiler) {
+            sendResponse({ ok: true, profilerUnavailable: true });
+            return false;
+        }
+        exportTraceSessions.delete(exportSessionId);
+        const initMeta = (request.meta && typeof request.meta === 'object') ? { ...request.meta } : {};
+        const rec = getOrCreateBgTraceRecorder(exportSessionId, initMeta);
+        if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+            chrome.storage.local.get([
+                'endpoint', 'model', 'ttsEngine', 'ttsBackend', 'ttsDownloadSource',
+                'ttsColabGpu', 'ttsExportFetchPace', 'ttsExportTranslateConcurrency'
+            ], (cfg) => {
+                if (rec && cfg) {
+                    rec.setMeta({
+                        endpointOrigin: profiler.sanitizeUrl(cfg.endpoint || DEFAULT_ENDPOINT),
+                        model: cfg.model || DEFAULT_MODEL,
+                        ttsEngine: cfg.ttsEngine || 'ws_default',
+                        ttsBackend: cfg.ttsBackend || 'auto',
+                        ttsDownloadSource: cfg.ttsDownloadSource || 'current',
+                        ttsColabGpu: cfg.ttsColabGpu || 'T4',
+                        ttsExportFetchPace: normalizeExportFetchPace(cfg.ttsExportFetchPace),
+                        ttsExportTranslateConcurrency: Number(cfg.ttsExportTranslateConcurrency) || 3
+                    });
+                }
+                sendResponse({ ok: true });
+            });
+            return true;
+        }
+        sendResponse({ ok: true });
+        return false;
+    }
+    if (request.action === 'export_trace_finish') {
+        const exportSessionId = String(request.exportSessionId || '').trim();
+        const tabId = sender?.tab?.id;
+        const profiler = getExportProfiler();
+        const rec = resolveBgTraceRecorder(exportSessionId, tabId);
+        const backgroundData = rec ? rec.exportData() : null;
+
+        if (tabId != null && activeExportSessionByTab.get(tabId) === exportSessionId) {
+            activeExportSessionByTab.delete(tabId);
+        }
+        if (exportSessionId) {
+            exportTraceSessions.delete(exportSessionId);
+        }
+
+        if (!profiler) {
+            sendResponse({ ok: false, error: 'Export profiler unavailable' });
+            return false;
+        }
+
+        const merged = profiler.mergeTraces({
+            sessionId: exportSessionId,
+            meta: request.meta || {},
+            playerData: request.playerData || null,
+            backgroundData
+        });
+        const reportText = profiler.formatReportText(merged);
+        lastCompletedExportTrace = merged;
+
+        (async () => {
+            try {
+                if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+                    const compacted = profiler.compactTraceForStorage(merged);
+                    await chrome.storage.local.set({ [LAST_EXPORT_TRACE_STORAGE_KEY]: compacted });
+                }
+            } catch (err) {
+                console.warn('[STV Background] Failed to persist export trace:', err);
+            }
+            return { ok: true, trace: merged, summary: merged.summary, reportText };
+        })()
+            .then((res) => sendResponse(res))
+            .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+        return true;
+    }
+    if (request.action === 'get_last_export_trace') {
+        (async () => {
+            let trace = lastCompletedExportTrace;
+            if (!trace && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+                const stored = await chrome.storage.local.get([LAST_EXPORT_TRACE_STORAGE_KEY]);
+                trace = stored?.[LAST_EXPORT_TRACE_STORAGE_KEY] || null;
+                if (trace) {
+                    lastCompletedExportTrace = trace;
+                }
+            }
+            const profiler = getExportProfiler();
+            if (trace && profiler && !trace.summary) {
+                trace.summary = profiler.analyzeTrace(trace);
+            }
+            return {
+                ok: true,
+                trace: trace || null,
+                summary: trace?.summary || null
+            };
+        })()
+            .then((res) => sendResponse(res))
+            .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+        return true;
+    }
+    if (request.action === 'clear_last_export_trace') {
+        lastCompletedExportTrace = null;
+        (async () => {
+            if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+                await chrome.storage.local.remove([LAST_EXPORT_TRACE_STORAGE_KEY]);
+            }
+            return { ok: true };
+        })()
+            .then((res) => sendResponse(res))
+            .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
+        return true;
+    }
     if (request.action === 'get_runtime_config') {
         chrome.storage.local.get(['stv_locale'], (data) => sendResponse(data || {}));
         return true;
@@ -2137,6 +2595,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const serverUrl = normalizeServerUrl(request.serverUrl);
         const timeoutMs = (request.isColab || isRemoteTunnelUrl(serverUrl)) ? 6000 : 2500;
         const headers = buildAuthHeaders(request.apiKey);
+        const healthSpan = request.exportSessionId
+            ? bgStartSpan(request.exportSessionId, sender?.tab?.id, 'bg_vieneu_health', 'GET /health', {
+                serverUrl,
+                isColab: Boolean(request.isColab)
+            })
+            : null;
         fetchWithTimeout(`${serverUrl}/health`, { method: 'GET', headers }, timeoutMs)
             .then(async (res) => {
                 if (!res.ok) {
@@ -2144,10 +2608,26 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     throw new Error(`HTTP ${res.status}${txt ? ': ' + txt : ''}`);
                 }
                 const data = await res.json();
+                if (healthSpan) {
+                    healthSpan.end({
+                        gpuName: data?.gpu_name || '',
+                        backend: data?.backend || '',
+                        underlyingBackend: data?.underlying_backend || '',
+                        batchSupported: Boolean(data?.batch_supported),
+                        driveExportSupported: Boolean(data?.drive_export_supported),
+                        batchCodecs: Array.isArray(data?.batch_codecs) ? data.batch_codecs : [],
+                        maxStreams: Number(data?.max_streams) || 0,
+                        workers: Number(data?.workers) || 0,
+                        exportMaxStreams: Number(data?.export_max_streams) || 0,
+                        modelDtype: data?.model_dtype || ''
+                    });
+                }
                 sendResponse({ ok: true, data });
             })
             .catch((err) => {
-                sendResponse({ ok: false, error: err.name === 'AbortError' ? 'Timeout kết nối VieNeu' : err.message });
+                const errMsg = err.name === 'AbortError' ? 'Timeout kết nối VieNeu' : err.message;
+                if (healthSpan) healthSpan.fail(errMsg);
+                sendResponse({ ok: false, error: errMsg });
             });
         return true;
     }
@@ -2167,6 +2647,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         if (Number.isFinite(Number(request.ttlSec))) {
             body.ttl_sec = Math.max(10, Math.min(600, Number(request.ttlSec)));
         }
+        const scaleSpan = (mode === 'export' && (request.exportSessionId || request.leaseId))
+            ? bgStartSpan(request.exportSessionId || request.leaseId, sender?.tab?.id, 'bg_vieneu_scale_workers', 'POST /v1/workers/mode', {
+                mode,
+                requestedWorkers: body.workers || null,
+                gpuTier: body.gpu_tier || ''
+            })
+            : null;
         (async () => {
             const ttsCfg = await chrome.storage.local.get(['ttsApiKey']);
             const resolvedApiKey = (request.apiKey !== undefined && request.apiKey !== '')
@@ -2180,20 +2667,30 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             }, timeoutMs);
             if (!res.ok) {
                 const txt = await res.text().catch(() => '');
+                const errMsg = `HTTP ${res.status}${txt ? ': ' + txt : ''}`;
+                if (scaleSpan) scaleSpan.fail(errMsg, { status: res.status, unsupported: res.status === 404 || res.status === 405 });
                 sendResponse({
                     ok: false,
                     unsupported: res.status === 404 || res.status === 405,
                     status: res.status,
-                    error: `HTTP ${res.status}${txt ? ': ' + txt : ''}`
+                    error: errMsg
                 });
                 return;
             }
             const data = await res.json().catch(() => ({}));
+            if (scaleSpan) {
+                scaleSpan.end({
+                    activeWorkers: Number(data?.active_workers) || 0,
+                    maxStreams: Number(data?.max_streams) || 0
+                });
+            }
             sendResponse({ ok: true, data });
         })().catch((err) => {
+            const errMsg = err?.name === 'AbortError' ? 'Timeout chuyển chế độ worker VieNeu' : (err?.message || String(err));
+            if (scaleSpan) scaleSpan.fail(errMsg);
             sendResponse({
                 ok: false,
-                error: err?.name === 'AbortError' ? 'Timeout chuyển chế độ worker VieNeu' : (err?.message || String(err))
+                error: errMsg
             });
         });
         return true;
@@ -2226,7 +2723,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             const locData = await chrome.storage.local.get(['stv_locale']);
             await chrome.scripting.executeScript({
                 target: { tabId },
-                files: ['i18n.js', 'page-ui.js', 'extractor.js', 'tts-icon-describer.js', 'tts-player.js']
+                files: ['i18n.js', 'page-ui.js', 'extractor.js', 'tts-icon-describer.js', 'export-profiler.js', 'tts-player.js']
             });
             await chrome.scripting.executeScript({
                 target: { tabId },
@@ -2275,6 +2772,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const preloadOptions = {
             preserveOtherPreloads: Boolean(request.preserveOtherPreloads),
             exportSessionId: String(request.exportSessionId || ''),
+            chapter: Number.isInteger(Number(request.chapter)) ? Number(request.chapter) : null,
             senderUrl
         };
         const preloadId = makePreloadId(tabId, resolvedUrl);
@@ -2301,6 +2799,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const targetUrl = String(request.url || '').trim();
         const senderUrl = sender.tab.url || '';
         const exportSessionId = String(request.exportSessionId || '');
+        const chapterNum = Number.isInteger(Number(request.chapter)) ? Number(request.chapter) : null;
 
         const validator = globalThis.STV_UrlValidator || globalThis;
         let resolvedUrl = targetUrl;
@@ -2317,10 +2816,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         }
 
         const preloadId = makePreloadId(tabId, resolvedUrl);
+        if (chapterNum != null) {
+            preloadChapterHints.set(preloadId, chapterNum);
+        }
         const controller = new AbortController();
         registerExportController(exportProbeControllers, exportSessionId, controller);
+        const probeSpan = exportSessionId
+            ? bgStartSpan(exportSessionId, tabId, 'bg_probe_chapter_raw', 'Probe chapter raw HTML', {
+                chapter: chapterNum,
+                url: resolvedUrl
+            })
+            : null;
 
         (async () => {
+            const traceCtx = probeSpan ? {} : null;
             try {
                 const restored = await getOrRestorePreloadEntry(preloadId);
                 const existing = restored || preloadedChapters.get(preloadId);
@@ -2330,6 +2839,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     existing.origChunks.length > 0 &&
                     (existing.status === 'ready' || existing.status === 'translating')
                 ) {
+                    const cacheStatus = existing.status === 'ready' ? 'preload_ready' : 'preload_translating';
+                    if (probeSpan) {
+                        probeSpan.end({
+                            cacheStatus,
+                            chunksCount: existing.origChunks.length,
+                            rawChars: existing.origChunks.join('\n').length,
+                            hasNextUrl: Boolean(existing.nextNextUrl)
+                        });
+                    }
                     return {
                         ok: true,
                         preloadId,
@@ -2348,6 +2866,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     cachedRaw.origChunks.length > 0 &&
                     (Date.now() - (cachedRaw.createdAt || 0) <= PRELOAD_MAX_AGE_MS)
                 ) {
+                    if (probeSpan) {
+                        probeSpan.end({
+                            cacheStatus: 'raw_cache_hit',
+                            chunksCount: cachedRaw.origChunks.length,
+                            rawChars: cachedRaw.origChunks.join('\n').length,
+                            hasNextUrl: Boolean(cachedRaw.nextUrl)
+                        });
+                    }
                     return {
                         ok: true,
                         preloadId,
@@ -2359,7 +2885,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     };
                 }
 
-                const raw = await fetchAndExtractChapterRaw(tabId, resolvedUrl, controller.signal, senderUrl);
+                const raw = await fetchAndExtractChapterRaw(tabId, resolvedUrl, controller.signal, senderUrl, traceCtx);
                 cacheExportRawEntry({
                     preloadId,
                     tabId,
@@ -2370,6 +2896,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     pendingNextUrl: raw.pendingNextUrl || null,
                     createdAt: Date.now()
                 });
+                if (probeSpan) {
+                    probeSpan.end({
+                        cacheStatus: 'network_fetch',
+                        hasNextUrl: Boolean(raw.nextUrl),
+                        ...(traceCtx || {})
+                    });
+                }
                 return {
                     ok: true,
                     preloadId,
@@ -2379,6 +2912,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     alreadyReady: false,
                     alreadyTranslating: false
                 };
+            } catch (probeErr) {
+                if (probeSpan) {
+                    probeSpan.fail(probeErr?.message || String(probeErr), traceCtx || {});
+                }
+                throw probeErr;
             } finally {
                 unregisterExportController(exportProbeControllers, exportSessionId, controller);
             }
@@ -2464,6 +3002,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 targetUrl: resolvedUrl,
                 pendingNextGraceUsed: false,
                 createdAt: Date.now()
+            });
+            bgRecordEvent(exportSessionId, sender.tab.id, 'captcha', 'captcha_tab_opened', {
+                url: resolvedUrl,
+                chapter: request.chapter ?? null
             });
             return { ok: true, verifyTabId: createdTab.id, targetUrl: resolvedUrl };
         })()
@@ -2565,6 +3107,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 if (typeof chrome.tabs?.remove === 'function') {
                     try { await chrome.tabs.remove(verifyTabId); } catch {}
                 }
+                bgRecordEvent(exportSessionId, sender.tab.id, 'captcha', 'captcha_tab_verified', {
+                    url: resolvedUrl,
+                    chapter: request.chapter ?? null,
+                    chunksCount: payload.chunks.length
+                });
                 return {
                     ok: true,
                     status: 'verified',
@@ -2596,6 +3143,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
         const exportSessionId = String(request.exportSessionId || '');
         const rawTimeout = Number(request.timeoutMs);
         const timeoutMs = Number.isFinite(rawTimeout) ? Math.max(3000, Math.min(60000, rawTimeout)) : 25000;
+        const firstChapterNum = chapters[0]?.chapterNumber ?? null;
+        const glossSpan = exportSessionId
+            ? bgStartSpan(exportSessionId, sender.tab.id, 'bg_glossary_pre_extract', 'Pre-extract export glossary', {
+                chapter: firstChapterNum,
+                chapterCount: chapters.length
+            })
+            : null;
 
         (async () => {
             const config = await chrome.storage.local.get([
@@ -2603,15 +3157,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             ]);
             const apikey = (config.apikey || '').trim();
             if (!apikey || chapters.length === 0) {
+                if (glossSpan) glossSpan.end({ skipped: true, reason: !apikey ? 'no_api_key' : 'empty_chapters', addedCount: 0 });
                 return { ok: true, skipped: true, addedCount: 0, updated: false };
             }
 
             const endpoint = config.endpoint || DEFAULT_ENDPOINT;
             const validator = globalThis.STV_UrlValidator || globalThis;
             if (typeof validator.isValidUrl === 'function' && !validator.isValidUrl(endpoint)) {
+                if (glossSpan) glossSpan.fail('Invalid endpoint URL', { status: 0 });
                 return { ok: false, error: 'API Endpoint URL không hợp lệ', status: 0, rateLimited: false };
             }
             if (!globalThis.STV_GlossaryUtils || typeof globalThis.STV_GlossaryUtils.buildGlossaryPreExtractPromptPayload !== 'function') {
+                if (glossSpan) glossSpan.end({ skipped: true, reason: 'no_glossary_utils', addedCount: 0 });
                 return { ok: true, skipped: true, addedCount: 0, updated: false };
             }
 
@@ -2637,6 +3194,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             }
             const combinedRawText = parts.join('\n\n');
             if (!combinedRawText.trim()) {
+                if (glossSpan) glossSpan.end({ skipped: true, reason: 'empty_text', addedCount: 0 });
                 return { ok: true, skipped: true, addedCount: 0, updated: false };
             }
 
@@ -2654,6 +3212,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 try { controller.abort(); } catch {}
             }, timeoutMs);
             if (typeof timer.unref === 'function') timer.unref();
+            let llmMetrics = null;
 
             try {
                 const model = config.model || DEFAULT_MODEL;
@@ -2671,7 +3230,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             { role: 'user', content: userMessage }
                         ]
                     },
-                    signal: controller.signal
+                    signal: controller.signal,
+                    onMetrics: (m) => { llmMetrics = m; }
                 });
 
                 if (!aiRes.ok) {
@@ -2680,11 +3240,20 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         const errJson = await aiRes.json();
                         if (errJson?.error?.message) errMsg = errJson.error.message;
                     } catch {}
+                    const rateLimited = aiRes.status === 429 || aiRes.status === 503;
+                    if (glossSpan) {
+                        glossSpan.fail(errMsg, {
+                            rawChars: combinedRawText.length,
+                            ...(llmMetrics || {}),
+                            status: aiRes.status,
+                            rateLimited
+                        });
+                    }
                     return {
                         ok: false,
                         error: errMsg,
                         status: aiRes.status,
-                        rateLimited: aiRes.status === 429 || aiRes.status === 503
+                        rateLimited
                     };
                 }
 
@@ -2697,14 +3266,45 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 const newTerms = parsed?.newTerms || {};
                 const skippedTerms = parsed?.skippedTerms || [];
                 const saveRes = await savePreExtractedGlossaryTerms(newTerms, skippedTerms, activeProfile);
+                const addedCount = Object.keys(newTerms).length;
+                if (glossSpan) {
+                    glossSpan.end({
+                        rawChars: combinedRawText.length,
+                        ...(llmMetrics || {}),
+                        addedCount,
+                        updated: Boolean(saveRes?.updated),
+                        skipped: false,
+                        timedOut: false,
+                        status: aiRes.status,
+                        rateLimited: false
+                    });
+                }
                 return {
                     ok: true,
-                    addedCount: Object.keys(newTerms).length,
+                    addedCount,
                     updated: Boolean(saveRes?.updated)
                 };
             } catch (err) {
                 if (timedOut) {
+                    if (glossSpan) {
+                        glossSpan.fail('Pre-extract glossary timeout', {
+                            rawChars: combinedRawText.length,
+                            ...(llmMetrics || {}),
+                            timedOut: true,
+                            status: 0,
+                            rateLimited: false
+                        });
+                    }
                     return { ok: false, error: 'Pre-extract glossary timeout', status: 0, rateLimited: false, timedOut: true };
+                }
+                if (glossSpan) {
+                    glossSpan.fail(err?.message || String(err), {
+                        rawChars: combinedRawText.length,
+                        ...(llmMetrics || {}),
+                        timedOut: false,
+                        status: 0,
+                        rateLimited: false
+                    });
                 }
                 return { ok: false, error: err?.message || String(err), status: 0, rateLimited: false };
             } finally {
@@ -2713,7 +3313,10 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             }
         })()
             .then((res) => sendResponse(res))
-            .catch((err) => sendResponse({ ok: false, error: err?.message || String(err), rateLimited: false }));
+            .catch((err) => {
+                if (glossSpan) glossSpan.fail(err?.message || String(err));
+                sendResponse({ ok: false, error: err?.message || String(err), rateLimited: false });
+            });
         return true;
     }
 
@@ -2977,19 +3580,28 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
         const style = request.style === 'natural' ? 'natural' : 'tagged';
         const lang = request.lang === 'en' ? 'en' : 'vi';
+        const iconSpan = request.exportSessionId
+            ? bgStartSpan(request.exportSessionId, sender?.tab?.id, 'bg_resolve_tts_icons', 'Resolve AI TTS icons', {
+                chapter: request.chapter ?? null,
+                itemCount: rawItems.length
+            })
+            : null;
 
         (async () => {
+            let llmMetrics = null;
             const config = await chrome.storage.local.get([
                 'endpoint', 'apikey', 'model', TTS_ICON_CACHE_KEY, TTS_CUSTOM_ICONS_KEY, 'stvDebugLog'
             ]);
             const apikey = (config.apikey || '').trim();
             if (!apikey) {
+                if (iconSpan) iconSpan.fail('API key not configured', { ok: false, reason: 'no_api_key' });
                 sendResponse({ ok: false, reason: 'no_api_key', error: 'API key not configured' });
                 return;
             }
             const endpoint = (config.endpoint || '').trim() || DEFAULT_ENDPOINT;
             const validator = globalThis.STV_UrlValidator || globalThis;
             if (typeof validator.isValidUrl === 'function' && !validator.isValidUrl(endpoint)) {
+                if (iconSpan) iconSpan.fail('Invalid endpoint URL', { ok: false });
                 sendResponse({ ok: false, error: 'API Endpoint URL không hợp lệ' });
                 return;
             }
@@ -3005,6 +3617,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             })).filter((it) => Number.isFinite(it.id) && it.text.length > 0);
 
             if (normalizedItems.length === 0) {
+                if (iconSpan) iconSpan.end({ ok: true, resultCount: 0 });
                 sendResponse({ ok: true, results: [], cacheUpdates: {} });
                 return;
             }
@@ -3027,10 +3640,12 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         { role: 'user', content: userMessage }
                     ]
                 },
-                timeoutMs: 6000
+                timeoutMs: 6000,
+                onMetrics: (m) => { llmMetrics = m; }
             });
 
             if (!res.ok) {
+                if (iconSpan) iconSpan.fail(`HTTP ${res.status}`, { ok: false, status: res.status, ...(llmMetrics || {}) });
                 sendResponse({ ok: false, status: res.status, error: `HTTP ${res.status}` });
                 return;
             }
@@ -3039,6 +3654,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             const rawContent = json?.choices?.[0]?.message?.content || '';
             const parsed = describer.parseAiIconResponse(rawContent);
             if (!parsed) {
+                if (iconSpan) iconSpan.fail('Invalid AI icon response JSON', { ok: false, ...(llmMetrics || {}) });
                 sendResponse({ ok: false, error: 'Invalid AI icon response JSON' });
                 return;
             }
@@ -3089,11 +3705,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             if (config.stvDebugLog) {
                 console.log('[STV Background TTS Icons]', { model, style, lang, count: finalResults.length, cacheUpdates });
             }
+            if (iconSpan) {
+                iconSpan.end({ ok: true, ...(llmMetrics || {}), resultCount: finalResults.length });
+            }
             sendResponse({ ok: true, results: finalResults, cacheUpdates });
         })().catch((err) => {
             const msg = err?.name === 'AbortError'
                 ? 'Timeout mô tả icon TTS'
                 : (err?.message || String(err));
+            if (iconSpan) iconSpan.fail(msg, { ok: false });
             sendResponse({ ok: false, error: msg });
         });
         return true;
@@ -3233,6 +3853,60 @@ function handleStreamConnection(port) {
         const controller = new AbortController();
         activeRuns.set(runId, controller);
         let activeEndpoint = '';
+        const senderTabId = port?.sender?.tab?.id ?? null;
+        const ch1Span = (!isRetranslate && senderTabId != null && activeExportSessionByTab.has(senderTabId))
+            ? bgStartSpan(null, senderTabId, 'bg_ch1_translate', 'Translate Chapter 1 stream', {
+                chapter: 1,
+                runId
+            })
+            : null;
+        let llmMetrics = null;
+        let llmFetchStartedAt = null;
+        let firstSseAt = null;
+        let firstContentAt = null;
+        let firstReasoningAt = null;
+        let reasoningChars = 0;
+        let deltaChunks = 0;
+        let usage = null;
+        let promptBuildMs = 0;
+        let dnrSyncMs = 0;
+        let llmStreamMs = 0;
+        let llmTotalMs = 0;
+        let glossarySaveMs = 0;
+        let inputChars = 0;
+        let matchedGlossaryTerms = 0;
+        let accumulatedFullText = '';
+
+        const buildCh1SpanExtra = () => {
+            const llmFirstSseMs = (llmFetchStartedAt != null && firstSseAt != null)
+                ? roundTraceMs(firstSseAt - llmFetchStartedAt)
+                : 0;
+            const llmTtftMs = (llmFetchStartedAt != null && firstContentAt != null)
+                ? roundTraceMs(firstContentAt - llmFetchStartedAt)
+                : 0;
+            const llmReasoningWaitMs = (reasoningChars > 0 && firstContentAt != null)
+                ? roundTraceMs(Math.max(0, firstContentAt - (firstReasoningAt ?? llmFetchStartedAt ?? firstContentAt)))
+                : (reasoningChars > 0 && firstReasoningAt != null
+                    ? roundTraceMs(Math.max(0, getPerfNow() - firstReasoningAt))
+                    : 0);
+            return {
+                promptBuildMs,
+                inputChars,
+                matchedGlossaryTerms,
+                dnrSyncMs,
+                ...(llmMetrics || {}),
+                llmFirstSseMs,
+                llmTtftMs,
+                llmReasoningWaitMs,
+                llmReasoningChars: reasoningChars,
+                llmStreamMs,
+                llmTotalMs,
+                outputChars: accumulatedFullText.length,
+                deltaChunks,
+                ...(usage ? { usage } : {}),
+                glossarySaveMs
+            };
+        };
 
         try {
             const config = await chrome.storage.local.get([
@@ -3241,6 +3915,7 @@ function handleStreamConnection(port) {
 
             const apikey = (config.apikey || '').trim();
             if (!apikey) {
+                if (ch1Span) ch1Span.fail('API key not configured', { code: 401 });
                 safePortPost(port, {
                     type: 'error',
                     runId,
@@ -3255,6 +3930,7 @@ function handleStreamConnection(port) {
             activeEndpoint = endpoint;
             const validator = globalThis.STV_UrlValidator || globalThis;
             if (typeof validator.isValidUrl === 'function' && !validator.isValidUrl(endpoint)) {
+                if (ch1Span) ch1Span.fail('Invalid API endpoint URL', { code: 400 });
                 safePortPost(port, {
                     type: 'error',
                     runId,
@@ -3276,6 +3952,7 @@ function handleStreamConnection(port) {
             let userMessage = '';
             let sentGlossary = {};
 
+            const tPromptStart = getPerfNow();
             if (isRetranslate) {
                 const origText = String(msg.text || '').trim();
                 finalSystemPrompt = 'Dịch câu/đoạn sau sang tiếng Việt. Trả về kết quả dịch thuần túy, KHÔNG có thẻ HTML hay Markdown, KHÔNG giải thích.';
@@ -3295,9 +3972,11 @@ function handleStreamConnection(port) {
             } else {
                 const textChunks = Array.isArray(msg.textChunks) ? msg.textChunks : [];
                 const pureTextForAPI = textChunks.join('\n');
+                inputChars = pureTextForAPI.length;
                 userMessage = pureTextForAPI;
                 if (globalThis.STV_GlossaryUtils && typeof globalThis.STV_GlossaryUtils.findMatchingGlossaryTerms === 'function') {
                     sentGlossary = globalThis.STV_GlossaryUtils.findMatchingGlossaryTerms(pureTextForAPI, glossary);
+                    matchedGlossaryTerms = Object.keys(sentGlossary).length;
                 }
                 if (globalThis.STV_GlossaryUtils && typeof globalThis.STV_GlossaryUtils.buildTranslationPromptPayload === 'function') {
                     const built = globalThis.STV_GlossaryUtils.buildTranslationPromptPayload(
@@ -3309,6 +3988,7 @@ function handleStreamConnection(port) {
                     userMessage = built.userMessage;
                 }
             }
+            promptBuildMs = roundTraceMs(getPerfNow() - tPromptStart);
 
             if (config.stvDebugLog) {
                 console.log('[STV Background Glossary] Sent to API:', {
@@ -3327,8 +4007,11 @@ function handleStreamConnection(port) {
                 });
             }
 
+            const tDnrStart = getPerfNow();
             await syncApiOriginStripRule(endpoint);
+            dnrSyncMs = roundTraceMs(getPerfNow() - tDnrStart);
 
+            llmFetchStartedAt = getPerfNow();
             const response = await fetchLlmChatCompletion(endpoint, {
                 headers: {
                     'Content-Type': 'application/json',
@@ -3345,7 +4028,8 @@ function handleStreamConnection(port) {
                         { role: 'user', content: userMessage }
                     ]
                 },
-                signal: controller.signal
+                signal: controller.signal,
+                onMetrics: (m) => { llmMetrics = m; }
             });
 
             if (!response.ok) {
@@ -3361,6 +4045,7 @@ function handleStreamConnection(port) {
                     } catch {}
                 }
                 errorMsg = await decorateForbiddenOriginError(errorMsg, response.status, endpoint);
+                if (ch1Span) ch1Span.fail(errorMsg, { ...buildCh1SpanExtra(), code: response.status });
                 safePortPost(port, {
                     type: 'error',
                     runId,
@@ -3374,7 +4059,6 @@ function handleStreamConnection(port) {
             const reader = response.body.getReader();
             const decoder = new TextDecoder('utf-8');
             let sseBuffer = '';
-            let accumulatedFullText = '';
 
             const processSseBlock = (textBlock) => {
                 for (const rawLine of textBlock.split('\n')) {
@@ -3393,9 +4077,24 @@ function handleStreamConnection(port) {
                     if (parsed && parsed.error) {
                         throw new Error(parsed.error.message || 'Lỗi nội bộ từ API');
                     }
+                    if (parsed && parsed.usage && typeof parsed.usage === 'object') {
+                        usage = parsed.usage;
+                    }
+
+                    const nowSse = getPerfNow();
+                    if (firstSseAt === null) {
+                        firstSseAt = nowSse;
+                    }
+                    const reasoningDelta = extractSseReasoningDelta(parsed);
+                    if (reasoningDelta) {
+                        if (firstReasoningAt === null) firstReasoningAt = nowSse;
+                        reasoningChars += reasoningDelta.length;
+                    }
 
                     const delta = parsed?.choices?.[0]?.delta?.content;
                     if (delta != null && delta !== '') {
+                        if (firstContentAt === null) firstContentAt = nowSse;
+                        deltaChunks += 1;
                         accumulatedFullText += delta;
                         if (!safePortPost(port, { type: 'delta', runId, delta })) {
                             abortRun(runId);
@@ -3425,9 +4124,15 @@ function handleStreamConnection(port) {
                 processSseBlock(sseBuffer);
             }
 
+            const streamEndedAt = getPerfNow();
+            llmTotalMs = llmFetchStartedAt != null ? roundTraceMs(streamEndedAt - llmFetchStartedAt) : 0;
+            const streamAnchor = firstContentAt ?? firstSseAt ?? llmFetchStartedAt;
+            llmStreamMs = streamAnchor != null ? roundTraceMs(streamEndedAt - streamAnchor) : 0;
+
             if (!controller.signal.aborted) {
                 // Tự động lưu glossary từ toàn bộ kết quả dịch hoàn tất trong Background (chỉ khi dịch cả chương)
                 if (!isRetranslate) {
+                    const tGloss = getPerfNow();
                     try {
                         const glossaryRes = await saveGlossaryTermsFromBackground(accumulatedFullText, activeProfile);
                         if (config.stvDebugLog) {
@@ -3455,21 +4160,27 @@ function handleStreamConnection(port) {
                     } catch (gErr) {
                         console.warn('[STV Background] saveGlossary error:', gErr);
                     }
+                    glossarySaveMs = roundTraceMs(getPerfNow() - tGloss);
                 }
 
+                if (ch1Span) ch1Span.end(buildCh1SpanExtra());
                 safePortPost(port, {
                     type: 'done',
                     runId
                 });
+            } else if (ch1Span) {
+                ch1Span.end({ ...buildCh1SpanExtra(), aborted: true });
             }
         } catch (err) {
             if (err.name === 'AbortError' || controller.signal.aborted) {
+                if (ch1Span) ch1Span.end({ ...buildCh1SpanExtra(), aborted: true });
                 return;
             }
             let errMsg = err?.message || String(err);
             if (activeEndpoint) {
                 errMsg = await decorateForbiddenOriginError(errMsg, 0, activeEndpoint);
             }
+            if (ch1Span) ch1Span.fail(errMsg, buildCh1SpanExtra());
             safePortPost(port, {
                 type: 'error',
                 runId,
@@ -3706,6 +4417,24 @@ function handleTtsBatchPortConnection(port) {
             body.batch_size = Math.min(64, Math.floor(Number(msg.batchSize)));
         }
 
+        const totalChars = inputs.reduce((acc, s) => acc + String(s || '').length, 0);
+        const batchSpan = bgStartSpan(msg.exportSessionId, port?.sender?.tab?.id, 'bg_tts_batch', 'POST /v1/audio/batch', {
+            chapter: msg.chapter ?? null,
+            batchIndex: msg.batchIndex ?? null,
+            items: inputs.length,
+            totalChars,
+            audioFormat: body.audio_format,
+            batchSize: body.batch_size || null
+        });
+        let retries = 0;
+        let retryWaitMs = 0;
+        let ttfbMs = 0;
+        let streamReadMs = 0;
+        let base64EncodeMs = 0;
+        let totalWireBytes = 0;
+        let itemsEmitted = 0;
+        let httpStatus = 0;
+
         try {
             const ttsCfg = await chrome.storage.local.get(['ttsApiKey', 'stvDebugLog']);
             const resolvedApiKey = (msg.apiKey !== undefined && msg.apiKey !== '') ? msg.apiKey : (ttsCfg.ttsApiKey || '');
@@ -3725,30 +4454,50 @@ function handleTtsBatchPortConnection(port) {
             const maxBatchRetries = 2;
             let response = null;
             for (let attempt = 0; attempt <= maxBatchRetries; attempt += 1) {
+                const tFetchStart = getPerfNow();
                 response = await fetch(`${serverUrl}/v1/audio/batch`, {
                     method: 'POST',
                     headers: buildAuthHeaders(resolvedApiKey, { 'Content-Type': 'application/json' }),
                     body: JSON.stringify(body),
                     signal: controller.signal
                 });
+                ttfbMs = roundTraceMs(getPerfNow() - tFetchStart);
+                httpStatus = response.status || 0;
                 if ((response.status !== 429 && response.status !== 503) || attempt >= maxBatchRetries) break;
+                retries += 1;
+                const delayMs = 2000 * (attempt + 1);
+                retryWaitMs += delayMs;
                 await response.body?.cancel?.().catch(() => {});
-                await waitTtsRetryDelay(2000 * (attempt + 1), controller.signal, () => disconnected);
+                await waitTtsRetryDelay(delayMs, controller.signal, () => disconnected);
             }
 
             if (!response.ok) {
                 const errJson = await response.json().catch(() => null);
                 const errMsg = errJson?.error?.message || `VieNeu Batch API trả lỗi HTTP ${response.status}`;
                 const unsupported = response.status === 404 || response.status === 405;
+                if (batchSpan) {
+                    batchSpan.fail(errMsg, {
+                        unsupported,
+                        httpStatus,
+                        retries,
+                        retryWaitMs,
+                        ttfbMs
+                    });
+                }
                 if (!disconnected && !controller.signal.aborted) {
                     safePortPost(port, { type: 'error', unsupported, status: response.status, error: errMsg });
                 }
                 return;
             }
 
+            const tStreamStart = getPerfNow();
             const parser = createStvbStreamParser((idx, payloadBytes, respSampleRate, codec) => {
                 if (disconnected || controller.signal.aborted) return false;
+                totalWireBytes += payloadBytes?.byteLength || 0;
+                itemsEmitted += 1;
+                const tB64 = getPerfNow();
                 const b64 = uint8ArrayToBase64(payloadBytes);
+                base64EncodeMs += getPerfNow() - tB64;
                 if (!safePortPost(port, { type: 'item', index: idx, audio: b64, sampleRate: respSampleRate, codec })) {
                     abortCurrent();
                     return false;
@@ -3763,17 +4512,52 @@ function handleTtsBatchPortConnection(port) {
                     if (done) break;
                     if (disconnected || controller.signal.aborted) {
                         try { await reader.cancel(); } catch {}
+                        if (batchSpan) {
+                            batchSpan.end({
+                                aborted: true,
+                                disconnected,
+                                httpStatus,
+                                retries,
+                                retryWaitMs,
+                                ttfbMs,
+                                base64EncodeMs: roundTraceMs(base64EncodeMs),
+                                totalWireBytes,
+                                itemsEmitted
+                            });
+                        }
                         return;
                     }
-                    if (value && !parser.push(value)) return;
+                    if (value && !parser.push(value)) {
+                        if (batchSpan) {
+                            batchSpan.end({
+                                aborted: true,
+                                disconnected,
+                                httpStatus,
+                                retries,
+                                retryWaitMs,
+                                ttfbMs,
+                                base64EncodeMs: roundTraceMs(base64EncodeMs),
+                                totalWireBytes,
+                                itemsEmitted
+                            });
+                        }
+                        return;
+                    }
                 }
             } else {
                 const buf = await response.arrayBuffer();
-                if (disconnected || controller.signal.aborted) return;
+                if (disconnected || controller.signal.aborted) {
+                    if (batchSpan) batchSpan.end({ aborted: true, disconnected, httpStatus });
+                    return;
+                }
                 parser.push(new Uint8Array(buf));
             }
-            if (disconnected || controller.signal.aborted) return;
+            if (disconnected || controller.signal.aborted) {
+                if (batchSpan) batchSpan.end({ aborted: true, disconnected, httpStatus });
+                return;
+            }
             parser.finish();
+            streamReadMs = roundTraceMs(getPerfNow() - tStreamStart);
 
             const stats = {
                 audioSec: Number(response.headers?.get('X-Batch-Audio-Sec') || 0) || 0,
@@ -3782,14 +4566,57 @@ function handleTtsBatchPortConnection(port) {
                 dtype: response.headers?.get('X-Batch-Dtype') || '',
                 codec: response.headers?.get('X-Batch-Codec') || ''
             };
+            if (batchSpan) {
+                batchSpan.end({
+                    httpStatus,
+                    retries,
+                    retryWaitMs,
+                    ttfbMs,
+                    streamReadMs,
+                    base64EncodeMs: roundTraceMs(base64EncodeMs),
+                    totalWireBytes,
+                    itemsEmitted,
+                    serverAudioSec: stats.audioSec,
+                    serverWallSec: stats.wallSec,
+                    serverSpeedup: stats.speedup,
+                    serverDtype: stats.dtype,
+                    serverCodec: stats.codec
+                });
+            }
             if (!disconnected && !controller.signal.aborted) {
                 safePortPost(port, { type: 'done', stats });
             }
         } catch (err) {
-            if (err.name === 'AbortError' || disconnected) return;
+            if (err.name === 'AbortError' || disconnected) {
+                if (batchSpan) {
+                    batchSpan.end({
+                        aborted: true,
+                        disconnected,
+                        httpStatus,
+                        retries,
+                        retryWaitMs,
+                        ttfbMs,
+                        base64EncodeMs: roundTraceMs(base64EncodeMs),
+                        totalWireBytes,
+                        itemsEmitted
+                    });
+                }
+                return;
+            }
             const friendly = /Failed to fetch|NetworkError/i.test(err.message)
                 ? `Không kết nối được tới VieNeu server (${serverUrl}). Hãy kiểm tra Server/Tunnel trước.`
                 : err.message;
+            if (batchSpan) {
+                batchSpan.fail(friendly, {
+                    httpStatus,
+                    retries,
+                    retryWaitMs,
+                    ttfbMs,
+                    base64EncodeMs: roundTraceMs(base64EncodeMs),
+                    totalWireBytes,
+                    itemsEmitted
+                });
+            }
             safePortPost(port, { type: 'error', error: friendly });
         } finally {
             keepAlive.stop();
@@ -3836,6 +4663,20 @@ function handleColabExportPortConnection(port) {
         const body = (op === 'batch' && msg.sampling)
             ? { ...rawPayload, ...buildVieNeuSamplingParams(msg.sampling, 380) }
             : rawPayload;
+        const driveSessionId = msg.exportSessionId || body.session_id || '';
+        const driveInputs = Array.isArray(body.inputs) ? body.inputs : [];
+        const driveSpan = driveSessionId
+            ? bgStartSpan(driveSessionId, port?.sender?.tab?.id, `bg_colab_drive_${op}`, `POST /v1/export/${op}`, {
+                op,
+                chapter: body.chapter_index ?? null,
+                batchIndex: body.batch_index ?? null,
+                items: driveInputs.length,
+                totalChars: driveInputs.reduce((acc, s) => acc + String(s || '').length, 0)
+            })
+            : null;
+        let retries = 0;
+        let retryWaitMs = 0;
+        let httpStatus = 0;
 
         try {
             const ttsCfg = await chrome.storage.local.get(['ttsApiKey', 'stvDebugLog']);
@@ -3860,15 +4701,20 @@ function handleColabExportPortConnection(port) {
                     body: JSON.stringify(body),
                     signal: controller.signal
                 });
+                httpStatus = response.status || 0;
                 if ((response.status !== 429 && response.status !== 503) || attempt >= maxRetries) break;
+                retries += 1;
+                const delayMs = 2000 * (attempt + 1);
+                retryWaitMs += delayMs;
                 await response.body?.cancel?.().catch(() => {});
-                await waitTtsRetryDelay(2000 * (attempt + 1), controller.signal, () => disconnected);
+                await waitTtsRetryDelay(delayMs, controller.signal, () => disconnected);
             }
 
             if (!response.ok) {
                 const errJson = await response.json().catch(() => null);
                 const errMsg = errJson?.error?.message || errJson?.detail || `VieNeu Drive Export HTTP ${response.status}`;
                 const unsupported = response.status === 404 || response.status === 405;
+                if (driveSpan) driveSpan.fail(errMsg, { unsupported, httpStatus, retries, retryWaitMs });
                 if (!disconnected && !controller.signal.aborted) {
                     safePortPost(port, { type: 'error', unsupported, status: response.status, error: errMsg });
                 }
@@ -3876,14 +4722,32 @@ function handleColabExportPortConnection(port) {
             }
 
             const data = await response.json().catch(() => ({}));
+            if (driveSpan) {
+                driveSpan.end({
+                    httpStatus,
+                    retries,
+                    retryWaitMs,
+                    audioSec: Number(data?.audio_sec) || 0,
+                    totalAudioSec: Number(data?.total_audio_sec) || 0,
+                    serverWallSec: Number(data?.wall_sec) || 0,
+                    serverSpeedup: Number(data?.speedup) || 0,
+                    dtype: data?.dtype || '',
+                    byteLength: Number(data?.byte_length) || 0,
+                    format: data?.format || ''
+                });
+            }
             if (!disconnected && !controller.signal.aborted) {
                 safePortPost(port, { type: 'result', data });
             }
         } catch (err) {
-            if (err.name === 'AbortError' || disconnected) return;
+            if (err.name === 'AbortError' || disconnected) {
+                if (driveSpan) driveSpan.end({ aborted: true, disconnected, httpStatus, retries, retryWaitMs });
+                return;
+            }
             const friendly = /Failed to fetch|NetworkError/i.test(err.message)
                 ? `Không kết nối được tới VieNeu server (${serverUrl}). Hãy kiểm tra Server/Tunnel trước.`
                 : err.message;
+            if (driveSpan) driveSpan.fail(friendly, { httpStatus, retries, retryWaitMs });
             safePortPost(port, { type: 'error', error: friendly });
         } finally {
             keepAlive.stop();
@@ -4032,6 +4896,25 @@ chrome.runtime.onConnect.addListener((port) => {
         if (msg.voice) {
             body.voice = msg.voice;
         }
+        const speechSpan = msg.exportSessionId
+            ? bgStartSpan(msg.exportSessionId, port?.sender?.tab?.id, 'bg_tts_speech', 'POST /v1/audio/speech', {
+                chapter: msg.chapter ?? null,
+                segIndex: msg.segIndex ?? null,
+                textChars: body.input.length,
+                sampleRate
+            })
+            : null;
+        let retries = 0;
+        let retryWaitMs = 0;
+        let httpStatus = 0;
+        let ttfbMs = 0;
+        let firstChunkMs = 0;
+        let streamMs = 0;
+        let chunkCount = 0;
+        let totalBase64Bytes = 0;
+        let doneUsage = null;
+        let streamStartPerf = null;
+        let firstChunkPerf = null;
 
         try {
             const ttsCfg = await chrome.storage.local.get(['ttsApiKey', 'stvDebugLog']);
@@ -4049,15 +4932,22 @@ chrome.runtime.onConnect.addListener((port) => {
             const maxBusyRetries = 3;
             let response = null;
             for (let attempt = 0; attempt <= maxBusyRetries; attempt += 1) {
+                const tFetch = getPerfNow();
+                if (streamStartPerf === null) streamStartPerf = tFetch;
                 response = await fetch(`${serverUrl}/v1/audio/speech`, {
                     method: 'POST',
                     headers: buildAuthHeaders(resolvedApiKey, { 'Content-Type': 'application/json' }),
                     body: JSON.stringify(body),
                     signal: controller.signal
                 });
+                ttfbMs = roundTraceMs(getPerfNow() - tFetch);
+                httpStatus = response.status || 0;
                 if (response.status !== 429 || attempt >= maxBusyRetries) break;
+                retries += 1;
+                const delayMs = 1500 * (attempt + 1);
+                retryWaitMs += delayMs;
                 await response.body?.cancel?.().catch(() => {});
-                await waitTtsRetryDelay(1500 * (attempt + 1), controller.signal, () => disconnected);
+                await waitTtsRetryDelay(delayMs, controller.signal, () => disconnected);
             }
 
             if (!response.ok) {
@@ -4081,6 +4971,12 @@ chrome.runtime.onConnect.addListener((port) => {
                     try {
                         const ev = JSON.parse(jsonStr);
                         if (ev.type === 'speech.audio.delta' && ev.audio) {
+                            if (firstChunkPerf === null) {
+                                firstChunkPerf = getPerfNow();
+                                firstChunkMs = streamStartPerf != null ? roundTraceMs(firstChunkPerf - streamStartPerf) : 0;
+                            }
+                            chunkCount += 1;
+                            totalBase64Bytes += ev.audio.length;
                             const chunkSampleRate = Number(ev.sample_rate || ev.sampleRate) || sampleRate;
                             if (!safePortPost(port, { type: 'chunk', audio: ev.audio, sampleRate: chunkSampleRate })) {
                                 abortCurrent();
@@ -4088,6 +4984,7 @@ chrome.runtime.onConnect.addListener((port) => {
                             }
                         } else if (ev.type === 'speech.audio.done') {
                             sentDone = true;
+                            doneUsage = ev.usage || null;
                             safePortPost(port, { type: 'done', usage: ev.usage || null });
                         }
                     } catch {
@@ -4115,16 +5012,71 @@ chrome.runtime.onConnect.addListener((port) => {
                 if (!processSseLines(sseBuffer)) return;
             }
 
+            streamMs = firstChunkPerf != null ? roundTraceMs(getPerfNow() - firstChunkPerf) : 0;
+
             if (!sentDone && !disconnected && !controller.signal.aborted) {
                 safePortPost(port, { type: 'done', usage: null });
             }
+            if (speechSpan) {
+                speechSpan.end({
+                    httpStatus,
+                    retries,
+                    retryWaitMs,
+                    ttfbMs,
+                    firstChunkMs,
+                    streamMs,
+                    chunkCount,
+                    totalBase64Bytes,
+                    ...(doneUsage ? { usage: doneUsage } : {}),
+                    aborted: Boolean(disconnected || controller.signal.aborted)
+                });
+            }
         } catch (err) {
-            if (err.name === 'AbortError' || disconnected) return;
+            if (err.name === 'AbortError' || disconnected) {
+                if (speechSpan) {
+                    speechSpan.end({
+                        aborted: true,
+                        disconnected,
+                        httpStatus,
+                        retries,
+                        retryWaitMs,
+                        ttfbMs,
+                        firstChunkMs,
+                        chunkCount,
+                        totalBase64Bytes
+                    });
+                }
+                return;
+            }
             const friendly = /Failed to fetch|NetworkError/i.test(err.message)
                 ? `Không kết nối được tới VieNeu server (${serverUrl}). Hãy bật Server trong Popup trước.`
                 : err.message;
+            if (speechSpan) {
+                speechSpan.fail(friendly, {
+                    httpStatus,
+                    retries,
+                    retryWaitMs,
+                    ttfbMs,
+                    firstChunkMs,
+                    chunkCount,
+                    totalBase64Bytes
+                });
+            }
             safePortPost(port, { type: 'error', error: friendly });
         } finally {
+            if (speechSpan) {
+                speechSpan.end({
+                    aborted: true,
+                    disconnected,
+                    httpStatus,
+                    retries,
+                    retryWaitMs,
+                    ttfbMs,
+                    firstChunkMs,
+                    chunkCount,
+                    totalBase64Bytes
+                });
+            }
             if (activeController === controller) {
                 activeController = null;
             }
@@ -4295,7 +5247,7 @@ async function handleAutoAdvanceOnTabComplete(tabId, pending) {
                 entry.consumedByPage = true;
                 await chrome.scripting.executeScript({
                     target: { tabId },
-                    files: ['i18n.js', 'page-ui.js', 'glossary-utils.js', 'translator.js', 'tts-icon-describer.js', 'tts-player.js']
+                    files: ['i18n.js', 'page-ui.js', 'glossary-utils.js', 'translator.js', 'tts-icon-describer.js', 'export-profiler.js', 'tts-player.js']
                 });
 
                 const prepRes = await chrome.scripting.executeScript({
@@ -4347,7 +5299,7 @@ async function handleAutoAdvanceOnTabComplete(tabId, pending) {
         // Chế độ chỉ đọc (truyện tiếng Việt sẵn)
         await chrome.scripting.executeScript({
             target: { tabId },
-            files: ['i18n.js', 'page-ui.js', 'extractor.js', 'tts-icon-describer.js', 'tts-player.js']
+            files: ['i18n.js', 'page-ui.js', 'extractor.js', 'tts-icon-describer.js', 'export-profiler.js', 'tts-player.js']
         });
         await chrome.scripting.executeScript({
             target: { tabId },
@@ -4372,6 +5324,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
     deletePendingAutoAdvance(tabId);
+    activeExportSessionByTab.delete(tabId);
     cleanupTabPreloads(tabId, null, { forceAll: true });
     for (const [sid, track] of Array.from(exportVerificationTabs.entries())) {
         if (!track || track.originTabId === tabId || track.verifyTabId === tabId) {

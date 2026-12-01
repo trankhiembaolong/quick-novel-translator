@@ -95,15 +95,10 @@ def _enable_offline_hf_if_cached(precision: str) -> bool:
         return False
 
 
-def detect_amd_dml_device_id(require_discrete: bool = False) -> Optional[Tuple[int, str, int]]:
-    """Return ``(dxgi_device_id, adapter_name, dedicated_vram_bytes)`` for the best GPU.
-
-    Uses Windows DXGI ``IDXGIFactory1::EnumAdapters1`` so the discrete GPU (e.g. AMD
-    Radeon RX 6550M) is chosen rather than defaulting blindly to index 0.
-    Returns ``None`` if no suitable hardware adapter is found or not on Windows.
-    """
+def enumerate_dml_adapters() -> list[Tuple[int, str, int, int, int]]:
+    """Return ``[(dxgi_device_id, adapter_name, dedicated_vram, shared_vram, vendor_id), ...]``."""
     if sys.platform != "win32":
-        return None
+        return []
     try:
         import ctypes
         from ctypes import wintypes
@@ -138,7 +133,7 @@ def detect_amd_dml_device_id(require_discrete: bool = False) -> Optional[Tuple[i
         dxgi = ctypes.windll.dxgi
         factory = ctypes.c_void_p()
         if dxgi.CreateDXGIFactory1(ctypes.byref(iid), ctypes.byref(factory)) != 0:
-            return None
+            return []
 
         vt_f = ctypes.cast(
             ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0],
@@ -149,7 +144,7 @@ def detect_amd_dml_device_id(require_discrete: bool = False) -> Optional[Tuple[i
         )(vt_f[12])
         release_factory = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)(vt_f[2])
 
-        best: Optional[Tuple[int, int, str, int]] = None  # (score, idx, name, vram)
+        adapters: list[Tuple[int, str, int, int, int]] = []
         idx = 0
         try:
             while True:
@@ -173,26 +168,79 @@ def detect_amd_dml_device_id(require_discrete: bool = False) -> Optional[Tuple[i
                     lower = name.lower()
                     is_software = bool(desc.Flags & 2)
                     is_virtual = any(tok in lower for tok in ("virtual", "mumu", "basic render"))
-                    vram = int(desc.DedicatedVideoMemory)
-                    if not is_software and not is_virtual and vram > 0:
-                        score = vram
-                        if desc.VendorId == 0x1002 and ("rx " in lower or "radeon rx" in lower):
-                            score += 10**12
-                        if best is None or score > best[0]:
-                            best = (score, idx, name, vram)
+                    ded_vram = int(desc.DedicatedVideoMemory)
+                    shr_vram = int(desc.SharedSystemMemory)
+                    if not is_software and not is_virtual and (ded_vram > 0 or shr_vram > 0):
+                        adapters.append((idx, name, ded_vram, shr_vram, int(desc.VendorId)))
                 idx += 1
         finally:
             release_factory(factory)
 
-        if best is None:
-            return None
-        _, dev_id, name, vram = best
-        if require_discrete and vram < _MIN_DISCRETE_VRAM_BYTES:
-            return None
-        return dev_id, name, vram
+        return adapters
     except Exception as exc:
         log.debug("DXGI adapter enumeration unavailable: %s", exc)
+        return []
+
+
+def detect_amd_dml_device_id(require_discrete: bool = False) -> Optional[Tuple[int, str, int]]:
+    """Return ``(dxgi_device_id, adapter_name, dedicated_vram_bytes)`` for the best GPU.
+
+    Uses Windows DXGI ``IDXGIFactory1::EnumAdapters1`` so the discrete GPU (e.g. AMD
+    Radeon RX 6550M) is chosen rather than defaulting blindly to index 0.
+    Returns ``None`` if no suitable hardware adapter is found or not on Windows.
+    """
+    adapters = enumerate_dml_adapters()
+    best: Optional[Tuple[int, int, str, int]] = None  # (score, idx, name, vram)
+    for idx, name, vram, _, vendor_id in adapters:
+        if vram <= 0:
+            continue
+        lower = name.lower()
+        score = vram
+        if vendor_id == 0x1002 and ("rx " in lower or "radeon rx" in lower):
+            score += 10**12
+        if best is None or score > best[0]:
+            best = (score, idx, name, vram)
+
+    if best is None:
         return None
+    _, dev_id, name, vram = best
+    if require_discrete and vram < _MIN_DISCRETE_VRAM_BYTES:
+        return None
+    return dev_id, name, vram
+
+
+def detect_listen_dml_device_id(require_discrete: bool = False) -> Optional[Tuple[int, str, int]]:
+    """Return ``(dxgi_device_id, adapter_name, dedicated_vram_bytes)`` for listen mode.
+
+    On dual-GPU systems (discrete GPU + integrated GPU), prefers the iGPU by default
+    so real-time listening avoids WDDM GPU queue contention with foreground 3D apps/games.
+    """
+    adapters = enumerate_dml_adapters()
+    if not adapters:
+        return None
+
+    env_id = os.environ.get("VIENEU_DML_DEVICE_ID")
+    if env_id is not None and env_id.strip() != "":
+        try:
+            target_id = int(env_id.strip())
+            for idx, name, ded_vram, _, _ in adapters:
+                if idx == target_id:
+                    return idx, name, ded_vram
+        except ValueError:
+            pass
+
+    prefer_igpu = os.environ.get("VIENEU_DML_PREFER_IGPU", "1").strip().lower() not in ("0", "false", "no")
+    if prefer_igpu:
+        discrete = [a for a in adapters if a[2] >= _MIN_DISCRETE_VRAM_BYTES]
+        integrated = [
+            a for a in adapters
+            if 0 < a[2] < _MIN_DISCRETE_VRAM_BYTES and a[3] >= 2_000_000_000
+        ]
+        if discrete and integrated:
+            best_igpu = max(integrated, key=lambda a: (a[2] + a[3], -a[0]))
+            return best_igpu[0], best_igpu[1], best_igpu[2]
+
+    return detect_amd_dml_device_id(require_discrete=require_discrete)
 
 
 def _patch_fast_sampling(eng) -> None:
@@ -275,20 +323,17 @@ def _new_session_options(ort, intra_threads: int, enable_dml: bool):
     so = ort.SessionOptions()
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     so.inter_op_num_threads = 1
-    so.add_session_config_entry("session.intra_op.allow_spinning", "0")
     so.add_session_config_entry("session.inter_op.allow_spinning", "0")
     so.add_session_config_entry("session.set_denormal_as_zero", "1")
     if enable_dml:
         # Required by DirectML when tensor dimensions (prompt length T, KV length P) vary per step
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
         so.enable_mem_pattern = False
         so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         so.intra_op_num_threads = 1
     else:
+        so.add_session_config_entry("session.intra_op.allow_spinning", "1")
         so.intra_op_num_threads = max(1, int(intra_threads))
-        try:
-            so.add_session_config_entry("memory.enable_memory_arena_shrinkage", "cpu:0")
-        except Exception:
-            pass
     return so
 
 
@@ -752,6 +797,7 @@ class OnnxEnginePool:
         *,
         eng=None,
         dml_info: Optional[Tuple[int, str, int]] = None,
+        export_dml_info: Optional[Tuple[int, str, int]] = None,
         onnx_subfolder: str = "onnx_update",
         export_capacity: Optional[int] = None,
         subproc_factory: Optional[Callable[[], object]] = None,
@@ -762,6 +808,7 @@ class OnnxEnginePool:
         self._primary = primary
         self._eng = eng
         self._dml_info = dml_info
+        self._export_dml_info = export_dml_info if export_dml_info is not None else dml_info
         self._onnx_subfolder = onnx_subfolder
         self._subproc_factory = subproc_factory
         self._cpu_clone_factory = cpu_clone_factory
@@ -811,8 +858,8 @@ class OnnxEnginePool:
 
         if export_capacity is not None:
             self._export_capacity = max(1, int(export_capacity))
-        elif dml_info is not None:
-            _, _, dev_vram = dml_info
+        elif self._export_dml_info is not None:
+            _, _, dev_vram = self._export_dml_info
             self._export_capacity = 3 if dev_vram >= 2_500_000_000 else 2
         else:
             self._export_capacity = max(1, len(self._slots))
@@ -881,8 +928,8 @@ class OnnxEnginePool:
 
     def _create_extra_slot(self, slot_index: int) -> Optional[_WorkerSlot]:
         # Slot 1 on discrete AMD GPU (>=2.5GB VRAM): isolated DML child process
-        if self._dml_info is not None and slot_index == 1:
-            dev_id, _, dev_vram = self._dml_info
+        if self._export_dml_info is not None and slot_index == 1:
+            dev_id, _, dev_vram = self._export_dml_info
             if dev_vram >= 2_500_000_000:
                 subproc = None
                 try:
@@ -1336,21 +1383,23 @@ def _configure_pool() -> None:
     import onnxruntime as ort
 
     cpu_count = os.cpu_count() or 4
-    dml_info: Optional[Tuple[int, str, int]] = None
+    listen_dml: Optional[Tuple[int, str, int]] = None
+    export_dml: Optional[Tuple[int, str, int]] = None
     if precision in ("amd_gpu", "auto") and "DmlExecutionProvider" in ort.get_available_providers():
-        dml_info = detect_amd_dml_device_id(require_discrete=(precision == "auto"))
+        listen_dml = detect_listen_dml_device_id(require_discrete=(precision == "auto"))
+        export_dml = detect_amd_dml_device_id(require_discrete=True) or listen_dml
 
-    dml_cpu_threads = 2
-    pure_cpu_threads = max(2, min(4, cpu_count // 2))
+    dml_cpu_threads = max(2, min(4, cpu_count // 3))
+    pure_cpu_threads = max(2, min(6, cpu_count // 2))
 
     eng = None
-    if dml_info is not None:
+    if listen_dml is not None:
         try:
-            eng = _load_engine_with_provider(oai, ort, dml_cpu_threads, dml_info)
+            eng = _load_engine_with_provider(oai, ort, dml_cpu_threads, listen_dml)
         except Exception as exc:
             log.warning("AMD DirectML GPU init failed (%s); falling back to CPU FP32.", exc)
             oai.ENGINE = None
-            dml_info = None
+            listen_dml = None
 
     if eng is None:
         eng = _load_engine_with_provider(oai, ort, pure_cpu_threads, None)
@@ -1364,8 +1413,8 @@ def _configure_pool() -> None:
     _wrap_fast_stream(eng)
 
     onnx_subfolder = "onnx_int8" if precision == "int8" else "onnx_update"
-    if dml_info is not None:
-        default_export = 3 if dml_info[2] >= 2_500_000_000 else 2
+    if listen_dml is not None:
+        default_export = 3 if (export_dml is not None and export_dml[2] >= 2_500_000_000) else 2
         try:
             export_cap = max(
                 1,
@@ -1394,7 +1443,8 @@ def _configure_pool() -> None:
         primary,
         pool_size=listen_streams,
         eng=eng,
-        dml_info=dml_info,
+        dml_info=listen_dml,
+        export_dml_info=export_dml,
         onnx_subfolder=onnx_subfolder,
         export_capacity=max(listen_streams, export_cap),
     )
@@ -1404,13 +1454,20 @@ def _configure_pool() -> None:
     eng.max_queue = max(pool.size * 4, int(os.environ.get("VIENEU_QUEUE", "16")))
     _register_worker_routes(oai, pool)
 
-    if dml_info is not None:
-        dev_id, dev_name, dev_vram = dml_info
+    if listen_dml is not None:
+        dev_id, dev_name, dev_vram = listen_dml
+        export_gpu_note = (
+            f" export_gpu={export_dml[1]} (device_id={export_dml[0]})"
+            if export_dml is not None and export_dml[0] != dev_id
+            else ""
+        )
         log.info(
-            "AMD DirectML listen mode ready: gpu=%s (device_id=%d, vram=%.2f GB) workers=%d export_capacity=%d queue=%d",
+            "AMD DirectML listen mode ready: gpu=%s (device_id=%d, vram=%.2f GB, cpu_threads=%d)%s workers=%d export_capacity=%d queue=%d",
             dev_name,
             dev_id,
             dev_vram / 1e9,
+            dml_cpu_threads,
+            export_gpu_note,
             pool.size,
             pool.export_capacity,
             eng.max_queue,

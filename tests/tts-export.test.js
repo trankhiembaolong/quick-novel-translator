@@ -243,6 +243,28 @@ test('optimized decodePcm16Base64ToFloat32, createAnchorTrimmer, and WSOLAProces
     }
 });
 
+test('compressLongSilencesFloat32 compresses multi-second internal and trailing silences while keeping speech bursts', () => {
+    const helpers = loadTtsHelpers();
+    assert.equal(typeof helpers.compressLongSilencesFloat32, 'function');
+
+    const sr = 24000;
+    const hop = 240; // 10ms
+    const totalFrames = 20 + 250 + 20 + 100; // 0.20s speech + 2.50s silence + 0.20s speech + 1.00s trailing silence
+    const buf = new Float32Array(totalFrames * hop);
+    for (let f = 0; f < 20; f++) {
+        for (let k = 0; k < hop; k++) buf[f * hop + k] = 0.25;
+    }
+    for (let f = 270; f < 290; f++) {
+        for (let k = 0; k < hop; k++) buf[f * hop + k] = 0.30;
+    }
+
+    const out = helpers.compressLongSilencesFloat32(buf, sr);
+    const expectedFrames = 20 + 35 + 20 + 10; // 0.20s + 0.35s + 0.20s + 0.10s = 0.85s
+    assert.equal(out.length, expectedFrames * hop);
+    assert.ok(Math.abs(out[0] - 0.25) < 1e-6);
+    assert.ok(Math.abs(out[(20 + 35) * hop] - 0.30) < 1e-6);
+});
+
 test('tts-player Shadow DOM enforces [hidden] over flex download bars and background falls back on pending nextUrl', () => {
     const root = path.resolve(__dirname, '..');
     const playerJs = fs.readFileSync(path.join(root, 'tts-player.js'), 'utf8');
@@ -312,15 +334,15 @@ test('getColabGpuExportConfig returns exact workers and maxChunkChars per GPU ti
     const helpers = loadTtsHelpers();
     assert.equal(typeof helpers.getColabGpuExportConfig, 'function');
 
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('T4') }, { tier: 'T4', workers: 6, maxChunkChars: 300 });
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('L4') }, { tier: 'L4', workers: 8, maxChunkChars: 320 });
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('A100') }, { tier: 'A100', workers: 12, maxChunkChars: 350 });
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('auto') }, { tier: 'auto', workers: 6, maxChunkChars: 300 });
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('auto', { export_max_streams: 8 }) }, { tier: 'auto', workers: 8, maxChunkChars: 300 });
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('auto', { export_max_streams: 12 }) }, { tier: 'auto', workers: 12, maxChunkChars: 300 });
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('auto', { export_max_streams: 24 }) }, { tier: 'auto', workers: 12, maxChunkChars: 300 });
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('T4', { export_max_streams: 12 }) }, { tier: 'T4', workers: 6, maxChunkChars: 300 });
-    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('unknown-tier') }, { tier: 'T4', workers: 6, maxChunkChars: 300 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('T4') }, { tier: 'T4', workers: 6, maxChunkChars: 220 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('L4') }, { tier: 'L4', workers: 8, maxChunkChars: 240 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('A100') }, { tier: 'A100', workers: 12, maxChunkChars: 240 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('auto') }, { tier: 'auto', workers: 6, maxChunkChars: 220 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('auto', { export_max_streams: 8 }) }, { tier: 'auto', workers: 8, maxChunkChars: 220 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('auto', { export_max_streams: 12 }) }, { tier: 'auto', workers: 12, maxChunkChars: 220 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('auto', { export_max_streams: 24 }) }, { tier: 'auto', workers: 12, maxChunkChars: 220 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('T4', { export_max_streams: 12 }) }, { tier: 'T4', workers: 6, maxChunkChars: 220 });
+    assert.deepStrictEqual({ ...helpers.getColabGpuExportConfig('unknown-tier') }, { tier: 'T4', workers: 6, maxChunkChars: 220 });
 
     assert.equal(typeof helpers.getColabGpuBatchSize, 'function');
     assert.equal(helpers.getColabGpuBatchSize('T4'), 16);
@@ -887,8 +909,8 @@ test('synthesizeBatchForExport ignores keepalive and resumes remaining items aft
 
 test('startTTSDownload uses OGG/Opus audioFormat and pipelines 2 concurrent stv-tts-batch requests', async () => {
     const longParagraph = 'Tiêu Viêm đứng trước cửa đá cổ xưa, đấu khí ngưng tụ nơi đầu ngón tay chuẩn bị phá giải phong ấn đã ngủ yên suốt ngàn năm.';
-    // 25 distinct long segments -> with T4 batch_max_size=16 -> 2 batches (16 + 9)
-    const lines = Array.from({ length: 25 }, (_, i) => `Mục ${i + 1}: ${longParagraph} ${longParagraph}`);
+    // 25 distinct long segments -> with T4 batch_max_size=16 -> 2 balanced batches (13 + 12)
+    const lines = Array.from({ length: 25 }, (_, i) => `Mục ${i + 1}: ${longParagraph}`);
     let inFlightBatches = 0;
     let maxConcurrentBatches = 0;
     const decodeCalls = [];
@@ -943,6 +965,7 @@ test('startTTSDownload uses OGG/Opus audioFormat and pipelines 2 concurrent stv-
     assert.equal(res.ok, true, `Expected pipelined opus batch ok, got: ${JSON.stringify(res)}`);
     assert.equal(createdAnchorClicks.length, 1);
     assert.equal(portStarts.length, 2, `Expected 2 batches for 25 segments, got ${portStarts.length}`);
+    assert.deepStrictEqual(portStarts.map((p) => p.inputs.length), [13, 12], 'Must split 25 segments evenly into 13 + 12 batches');
     assert.ok(portStarts.every((p) => p.audioFormat === 'opus'), 'Every batch request must request audioFormat=opus');
     assert.equal(maxConcurrentBatches, 2, `Expected 2 concurrent pipelined batches, got ${maxConcurrentBatches}`);
     assert.equal(decodeCalls.length, 25, `Expected OfflineAudioContext.decodeAudioData called 25 times, got ${decodeCalls.length}`);
@@ -1760,9 +1783,9 @@ test('getExportFetchPaceProfile and computeNaturalProbeDelayMs model natural, ge
 
     const naturalProfile = helpers.getExportFetchPaceProfile('natural', false);
     assert.equal(naturalProfile.pace, 'natural');
-    assert.equal(naturalProfile.lookaheadChapters, 2);
+    assert.equal(naturalProfile.lookaheadChapters, 3);
     assert.equal(naturalProfile.waveMaxChapters, 1);
-    assert.equal(naturalProfile.maxTranslateConcurrency, 2);
+    assert.equal(naturalProfile.maxTranslateConcurrency, 3);
 
     const steppedDownProfile = helpers.getExportFetchPaceProfile('natural', true);
     assert.equal(steppedDownProfile.pace, 'gentle');
@@ -1785,7 +1808,7 @@ test('getExportFetchPaceProfile and computeNaturalProbeDelayMs model natural, ge
     assert.equal(longElapsedJitter, 1050);
 });
 
-test('natural sliding-window pacing caps lookahead at 2 chapters and avoids burst probing', async () => {
+test('natural sliding-window pacing caps lookahead at 3 chapters, avoids burst probing, and translates in parallel', async () => {
     const ch1Text = 'Chương một mở đầu: Tiêu Viêm bước vào cổ điện tĩnh mịch. '.repeat(4).trim();
     const rawHanzi = '萧炎站在大殿之外，凝视着远方的火焰山脉，心中却涌起一阵莫名的悸动。'.repeat(3);
     const pad = 'Linh khí cuộn trào khắp kinh mạch khiến thiên địa biến sắc dữ dội suốt canh giờ dài.';
@@ -1796,11 +1819,12 @@ test('natural sliding-window pacing caps lookahead at 2 chapters and avoids burs
         'https://example.com/ch5': { id: 'ch5', rawChunks: [rawHanzi], translatedText: `Chương 5: ${pad}`, nextUrl: null }
     };
 
-    const harness = createMultiChapterPreloadHarness({ chaptersByUrl, preloadDelayMs: 15 });
+    const harness = createMultiChapterPreloadHarness({ chaptersByUrl, preloadDelayMs: 65 });
     const pcm16s = Buffer.from(new Int16Array(24000 * 16).buffer).toString('base64');
     const pcm38s = Buffer.from(new Int16Array(24000 * 38).buffer).toString('base64');
     let ch1SynthFinished = false;
     const probesBeforeCh1Done = [];
+    const probeTimes = [];
 
     const { res, portStarts } = await runColabDownloadTest({
         lines: [ch1Text],
@@ -1810,16 +1834,19 @@ test('natural sliding-window pacing caps lookahead at 2 chapters and avoids burs
         exportPaceOverride: {
             initialDelayMinMs: 5,
             initialDelayMaxMs: 5,
-            minGapMs: 8,
-            maxGapMs: 8,
+            minGapMs: 15,
+            maxGapMs: 15,
             settleJitterMinMs: 2,
             settleJitterMaxMs: 2
         },
         ttsColabGpu: 'T4',
         healthData: { status: 'ok', gpu_name: 'Tesla T4', batch_supported: true, batch_max_size: 16, model_dtype: 'float16' },
         onSendMessage({ msg, cb, sandbox, setTranslatedLines }) {
-            if (msg.action === 'probe_chapter_raw' && !ch1SynthFinished) {
-                probesBeforeCh1Done.push(msg.url);
+            if (msg.action === 'probe_chapter_raw') {
+                probeTimes.push(Date.now());
+                if (!ch1SynthFinished) {
+                    probesBeforeCh1Done.push(msg.url);
+                }
             }
             return harness.onSendMessage({ msg, cb, sandbox, setTranslatedLines });
         },
@@ -1829,7 +1856,7 @@ test('natural sliding-window pacing caps lookahead at 2 chapters and avoids burs
         },
         batchPortHandler({ msg, listeners }) {
             const isCh1 = String(msg.inputs[0] || '').includes('Chương một mở đầu');
-            const delayMs = isCh1 ? 120 : 15;
+            const delayMs = isCh1 ? 160 : 15;
             const audioB64 = isCh1 ? pcm16s : pcm38s;
             const audioSec = isCh1 ? 16 : 38;
             const t = setTimeout(() => {
@@ -1845,8 +1872,14 @@ test('natural sliding-window pacing caps lookahead at 2 chapters and avoids burs
 
     assert.equal(res.ok, true, `Expected natural pacing export ok, got: ${JSON.stringify(res)}`);
     assert.equal(res.chapters, 4);
-    assert.ok(probesBeforeCh1Done.length <= 2, `Lookahead during Ch1 must stay <= 2, got probes: ${probesBeforeCh1Done.join(',')}`);
-    assert.ok(harness.getMaxConcurrentTranslations() <= 2, `Natural pace must cap parallel translations <= 2, got ${harness.getMaxConcurrentTranslations()}`);
+    assert.ok(probesBeforeCh1Done.length <= 3, `Lookahead during Ch1 must stay <= 3, got probes: ${probesBeforeCh1Done.join(',')}`);
+    assert.equal(probesBeforeCh1Done.includes('https://example.com/ch5'), false, 'Lookahead cap must exclude Ch5 during Ch1');
+    for (let i = 1; i < probeTimes.length; i++) {
+        const gap = probeTimes[i] - probeTimes[i - 1];
+        assert.ok(gap >= 8, `Consecutive natural probes must be spaced apart (got ${gap}ms)`);
+    }
+    const maxConc = harness.getMaxConcurrentTranslations();
+    assert.ok(maxConc >= 2 && maxConc <= 3, `Natural pace must translate 2..3 chapters concurrently, got ${maxConc}`);
     const synthOrder = portStarts.filter((p) => p.portName === 'stv-tts-batch').map((p) => p.inputs[0]);
     assert.equal(synthOrder.length, 4);
     assert.ok(synthOrder[0].includes('Chương một mở đầu'));
@@ -1970,7 +2003,7 @@ test('CAPTCHA pause-and-resume opens visible verification tab, preserves audio, 
 });
 
 test('CAPTCHA pause supports manual resumeAfterVerification and Save Partial without losing audio', async () => {
-    const ch1Text = 'Chương một mở đầu: Tiêu Viêm bước vào cổ điện tĩnh mịch. '.repeat(4).trim();
+    const ch1Text = 'Chương một mở đầu: Tiêu Viêm bước vào cổ điện tĩnh mịch. '.repeat(3).trim();
     const rawHanzi = '萧炎站在大殿之外，凝视着远方的火焰山脉，心中却涌起一阵莫名的悸动。'.repeat(3);
     const pad = 'Linh khí cuộn trào khắp kinh mạch khiến thiên địa biến sắc dữ dội suốt canh giờ dài.';
 
@@ -2247,4 +2280,201 @@ test('natural fetch pace and CAPTCHA pause-resume verification are wired across 
         assert.ok(typeof i18n.DICTIONARY.vi[key] === 'string' && i18n.DICTIONARY.vi[key].length > 0, `Missing vi key ${key}`);
         assert.ok(typeof i18n.DICTIONARY.en[key] === 'string' && i18n.DICTIONARY.en[key].length > 0, `Missing en key ${key}`);
     }
+});
+
+test('splitSegmentsIntoBalancedBatches distributes items evenly without tiny tail batches', async () => {
+    const helpers = loadTtsHelpers();
+    const cases = [
+        { total: 0, cap: 16, expected: [] },
+        { total: 1, cap: 16, expected: [1] },
+        { total: 16, cap: 16, expected: [16] },
+        { total: 17, cap: 16, expected: [9, 8] },
+        { total: 25, cap: 16, expected: [13, 12] },
+        { total: 26, cap: 16, expected: [13, 13] },
+        { total: 33, cap: 16, expected: [11, 11, 11] },
+        { total: 34, cap: 16, expected: [12, 11, 11] },
+        { total: 34, cap: 32, expected: [17, 17] }
+    ];
+
+    for (const tc of cases) {
+        const segs = Array.from({ length: tc.total }, (_, i) => ({ text: `Đoạn ${i}` }));
+        const batches = Array.from(helpers.splitSegmentsIntoBalancedBatches(segs, tc.cap));
+        assert.deepStrictEqual(
+            batches.map((b) => b.texts.length),
+            tc.expected,
+            `Unexpected batch distribution for total=${tc.total}, cap=${tc.cap}`
+        );
+        let cursor = 0;
+        for (const b of batches) {
+            assert.equal(b.start, cursor);
+            for (let j = 0; j < b.texts.length; j++) {
+                assert.equal(b.texts[j], `Đoạn ${cursor + j}`);
+            }
+            cursor += b.texts.length;
+        }
+        assert.equal(cursor, tc.total);
+    }
+
+    const longBody = 'Linh khí cuộn trào khắp kinh mạch khiến thiên địa biến sắc dữ dội giữa đêm trăng sáng và kiếm khí rung chuyển núi rừng cổ xưa qua vạn năm lịch sử hào hùng bất diệt.';
+    const driveLines = Array.from({ length: 34 }, (_, i) => `Đoạn ${i + 1}: ${longBody}`);
+    const { res, colabExportCalls } = await runColabDownloadTest({
+        lines: driveLines,
+        downloadMinutes: 1,
+        ttsColabGpu: 'T4',
+        healthData: {
+            status: 'ok',
+            gpu_name: 'Tesla T4',
+            drive_export_supported: true,
+            batch_supported: true,
+            batch_max_size: 16,
+            model_dtype: 'float16'
+        }
+    });
+
+    assert.equal(res.ok, true, `Expected Drive export ok, got: ${JSON.stringify(res)}`);
+    const batchCalls = colabExportCalls
+        .filter((c) => c.op === 'batch')
+        .sort((a, b) => a.payload.batch_index - b.payload.batch_index);
+    assert.deepStrictEqual(batchCalls.map((c) => c.payload.batch_index), [0, 1, 2]);
+    assert.deepStrictEqual(
+        batchCalls.map((c) => c.payload.inputs.length),
+        [12, 11, 11],
+        'Colab Drive export must send 34 segments as [12, 11, 11]'
+    );
+});
+
+test('natural pace overlaps Ch2/Ch3 prefetch during Ch1 auto-translation while respecting concurrency cap and gentle isolation', async () => {
+    const ch1Text = 'Chương một mở đầu: Tiêu Viêm bước vào cổ điện tĩnh mịch. '.repeat(4).trim();
+    const rawHanzi = '萧炎站在大殿之外，凝视着远方的火焰山脉，心中却涌起一阵莫名的悸动。'.repeat(3);
+    const pad = 'Linh khí cuộn trào khắp kinh mạch khiến thiên địa biến sắc dữ dội suốt canh giờ dài.';
+    const chaptersByUrl = {
+        'https://example.com/ch2': { id: 'ch2', rawChunks: [rawHanzi], translatedText: `Chương 2 nối tiếp: ${pad}`, nextUrl: 'https://example.com/ch3' },
+        'https://example.com/ch3': { id: 'ch3', rawChunks: [rawHanzi], translatedText: `Chương 3 nối tiếp: ${pad}`, nextUrl: 'https://example.com/ch4' },
+        'https://example.com/ch4': { id: 'ch4', rawChunks: [rawHanzi], translatedText: `Chương 4 hoàn tất: ${pad}`, nextUrl: 'https://example.com/ch5' },
+        'https://example.com/ch5': { id: 'ch5', rawChunks: [rawHanzi], translatedText: `Chương 5 dự phòng: ${pad}`, nextUrl: null }
+    };
+
+    const runScenario = async (pace) => {
+        const harness = createMultiChapterPreloadHarness({ chaptersByUrl, preloadDelayMs: 70 });
+        let ch1Done = false;
+        const probesDuringCh1 = [];
+        let driveBatchAudioTotal = 0;
+
+        const out = await runColabDownloadTest({
+            lines: [ch1Text],
+            initialTranslated: false,
+            hasTranslationApiKey: true,
+            downloadMinutes: 10,
+            ttsExportTranslateConcurrency: 3,
+            ttsExportFetchPace: pace,
+            exportPaceOverride: {
+                initialDelayMinMs: 5,
+                initialDelayMaxMs: 5,
+                minGapMs: 12,
+                maxGapMs: 12,
+                settleJitterMinMs: 2,
+                settleJitterMaxMs: 2
+            },
+            ttsColabGpu: 'T4',
+            healthData: {
+                status: 'ok',
+                gpu_name: 'Tesla T4',
+                drive_export_supported: true,
+                batch_supported: true,
+                batch_max_size: 16,
+                model_dtype: 'float16'
+            },
+            onSendMessage({ msg, cb, sandbox, setTranslatedLines }) {
+                if (msg.action === 'translate_active_tab') {
+                    sandbox.STV_translationState = { active: true, runId: 11 };
+                    cb({ ok: true, data: 'success' });
+                    const t = setTimeout(() => {
+                        ch1Done = true;
+                        harness.eventLog.push('ch1_done');
+                        setTranslatedLines([ch1Text]);
+                        sandbox.STV_translationState = { active: false, runId: 11 };
+                        sandbox.dispatchEvent(new sandbox.CustomEvent('stv-translation-progress', {
+                            detail: { runId: 11, active: false }
+                        }));
+                    }, 140);
+                    if (typeof t.unref === 'function') t.unref();
+                    return true;
+                }
+                if (msg.action === 'probe_chapter_raw' && !ch1Done) {
+                    probesDuringCh1.push(msg.url);
+                }
+                return harness.onSendMessage({ msg, cb, sandbox, setTranslatedLines });
+            },
+            onConnectPort: harness.onConnectPort,
+            colabExportPortHandler({ msg, listeners }) {
+                const op = msg.op;
+                if (op === 'start') {
+                    listeners.msg.forEach((fn) => fn({
+                        type: 'result',
+                        data: { ok: true, session_id: msg.payload?.session_id, drive_dir: 'MyDrive/STV-VieNeu/Exports', output_format: 'wav' }
+                    }));
+                } else if (op === 'batch') {
+                    driveBatchAudioTotal += 165;
+                    listeners.msg.forEach((fn) => fn({
+                        type: 'result',
+                        data: { ok: true, audio_sec: 165, total_audio_sec: driveBatchAudioTotal }
+                    }));
+                } else if (op === 'finalize') {
+                    listeners.msg.forEach((fn) => fn({
+                        type: 'result',
+                        data: {
+                            ok: true,
+                            filename: msg.payload?.filename || 'stv-audio-11p-4ch.wav',
+                            audio_sec: driveBatchAudioTotal,
+                            chapters: msg.payload?.chapters || 4,
+                            byte_length: 4096044
+                        }
+                    }));
+                } else {
+                    listeners.msg.forEach((fn) => fn({ type: 'result', data: { ok: true } }));
+                }
+            },
+            extraSandbox: {
+                STV_findNextChapterUrl: (_doc, url) => (url === 'https://example.com/ch1' ? 'https://example.com/ch2' : null)
+            }
+        });
+
+        let activeDuringCh1 = 0;
+        let maxPipelineDuringCh1 = 0;
+        for (const ev of harness.eventLog) {
+            if (ev === 'ch1_done') break;
+            if (ev.startsWith('preload_start:')) {
+                activeDuringCh1 += 1;
+                maxPipelineDuringCh1 = Math.max(maxPipelineDuringCh1, activeDuringCh1);
+            } else if (ev.startsWith('preload_done:')) {
+                activeDuringCh1 = Math.max(0, activeDuringCh1 - 1);
+            }
+        }
+        return { out, probesDuringCh1, maxPipelineDuringCh1, eventLog: harness.eventLog };
+    };
+
+    const naturalRes = await runScenario('natural');
+    assert.equal(naturalRes.out.res.ok, true, `Expected natural overlap ok, got: ${JSON.stringify(naturalRes.out.res)}`);
+    assert.equal(naturalRes.out.res.chapters, 4);
+    assert.deepStrictEqual(
+        naturalRes.probesDuringCh1,
+        ['https://example.com/ch2', 'https://example.com/ch3'],
+        `Natural mode must overlap Ch2 & Ch3 probe during Ch1 without touching Ch4, got: ${naturalRes.probesDuringCh1}`
+    );
+    assert.ok(
+        naturalRes.maxPipelineDuringCh1 >= 1 && naturalRes.maxPipelineDuringCh1 <= 2,
+        `Natural mode must run <= 2 pipeline translations while Ch1 is translating (total <= 3), got: ${naturalRes.maxPipelineDuringCh1}`
+    );
+    const batchOrder = naturalRes.out.colabExportCalls
+        .filter((c) => c.op === 'batch')
+        .map((c) => c.payload.inputs[0]);
+    assert.equal(batchOrder.length, 4);
+    assert.ok(batchOrder[0].includes('Chương một mở đầu'));
+    assert.ok(batchOrder[1].includes('Chương 2 nối tiếp'));
+    assert.ok(batchOrder[2].includes('Chương 3 nối tiếp'));
+    assert.ok(batchOrder[3].includes('Chương 4 hoàn tất'));
+
+    const gentleRes = await runScenario('gentle');
+    assert.equal(gentleRes.out.res.ok, true, `Expected gentle export ok, got: ${JSON.stringify(gentleRes.out.res)}`);
+    assert.deepStrictEqual(gentleRes.probesDuringCh1, [], 'Gentle mode must NOT probe ahead during Ch1 translation');
 });

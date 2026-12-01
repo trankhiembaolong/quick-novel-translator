@@ -9,6 +9,7 @@
     const UrlValidator = window.STV_UrlValidator;
     const GlossaryUtils = window.STV_GlossaryUtils;
     const IconDescriber = window.STV_IconDescriber;
+    const ExportProfiler = window.STV_ExportProfiler;
 
     const DEFAULT_SETTINGS = {
         endpoint: 'https://openrouter.ai/api/v1/chat/completions',
@@ -103,6 +104,7 @@
         modelsEndpoint: '',
         isFetchingModels: false,
         modelDropdownOpen: false,
+        lastExportTrace: null,
         modelSearchQuery: '',
         modelProviderFilter: 'all',
         selectedModelProviderKey: ''
@@ -203,6 +205,7 @@
         renderIconLibraryList();
         updateVieNeuBadgeUI(state.vieneuRunning);
         updateColabStatusUI();
+        renderExportTraceSummary();
         if (state.modelDropdownOpen) {
             renderModelDropdown();
         }
@@ -1389,7 +1392,7 @@
 
         await chrome.scripting.executeScript({
             target: { tabId: state.activeTab.id },
-            files: ['i18n.js', 'page-ui.js', 'extractor.js', 'tts-icon-describer.js', 'tts-player.js']
+            files: ['i18n.js', 'page-ui.js', 'extractor.js', 'tts-icon-describer.js', 'export-profiler.js', 'tts-player.js']
         });
         await chrome.scripting.executeScript({
             target: { tabId: state.activeTab.id },
@@ -1458,7 +1461,7 @@
 
         await chrome.scripting.executeScript({
             target: { tabId: state.activeTab.id },
-            files: ['i18n.js', 'page-ui.js', 'extractor.js', 'tts-icon-describer.js', 'tts-player.js']
+            files: ['i18n.js', 'page-ui.js', 'extractor.js', 'tts-icon-describer.js', 'export-profiler.js', 'tts-player.js']
         });
         await chrome.scripting.executeScript({
             target: { tabId: state.activeTab.id },
@@ -3478,6 +3481,97 @@
             const ctrl = $(id);
             if (ctrl) ctrl.addEventListener('change', () => { void saveAllSettings(); });
         });
+        $('btn-download-export-trace')?.addEventListener('click', () => { void handleDownloadExportTrace(); });
+        $('btn-copy-export-report')?.addEventListener('click', () => { void handleCopyExportReport(); });
+    }
+
+    async function fetchLastExportTrace() {
+        try {
+            const resp = await chrome.runtime.sendMessage({ action: 'get_last_export_trace' });
+            if (resp && resp.ok && resp.trace) {
+                state.lastExportTrace = resp.trace;
+                return resp.trace;
+            }
+        } catch {}
+        state.lastExportTrace = null;
+        return null;
+    }
+
+    function renderExportTraceSummary(overrideMessage = null) {
+        const el = $('export-trace-summary');
+        if (!el) return;
+        if (overrideMessage) {
+            el.hidden = false;
+            el.textContent = overrideMessage;
+            return;
+        }
+        const trace = state.lastExportTrace;
+        if (!trace) {
+            el.hidden = true;
+            el.textContent = '';
+            return;
+        }
+        const summary = trace.summary || (ExportProfiler ? ExportProfiler.analyzeTrace(trace) : null);
+        if (!summary || !summary.overview) {
+            el.hidden = true;
+            el.textContent = '';
+            return;
+        }
+        const ov = summary.overview;
+        const audioMin = ((Number(ov.audioSec) || 0) / 60).toFixed(1).replace(/\.0$/, '');
+        const wallMin = ((Number(ov.wallMs) || 0) / 60000).toFixed(1).replace(/\.0$/, '');
+        const top = summary.bottlenecks?.[0];
+        const topLabel = top ? `${top.title} (${top.sharePct}%)` : '-';
+        el.hidden = false;
+        el.textContent = t('export_trace_summary_line', {
+            audioMin,
+            wallMin,
+            chapters: ov.chaptersCompleted || 0,
+            topBottleneck: topLabel
+        });
+    }
+
+    async function refreshExportTraceSummaryUI() {
+        await fetchLastExportTrace();
+        renderExportTraceSummary();
+    }
+
+    async function handleDownloadExportTrace() {
+        const trace = (await fetchLastExportTrace()) || state.lastExportTrace;
+        if (!trace) {
+            renderExportTraceSummary(t('export_trace_empty'));
+            return;
+        }
+        const d = new Date(trace.endedAt || Date.now());
+        const pad = (n) => String(n).padStart(2, '0');
+        const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+        const filename = `stv-export-trace-${stamp}.json`;
+        const payload = JSON.stringify(trace, null, 2);
+        const blob = new Blob([payload], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        URL.revokeObjectURL(url);
+        renderExportTraceSummary(t('export_trace_downloaded', { filename }));
+    }
+
+    async function handleCopyExportReport() {
+        const trace = (await fetchLastExportTrace()) || state.lastExportTrace;
+        if (!trace) {
+            renderExportTraceSummary(t('export_trace_empty'));
+            return;
+        }
+        const report = ExportProfiler
+            ? ExportProfiler.formatReportText(trace, { includeTimeline: true })
+            : JSON.stringify(trace.summary || trace, null, 2);
+        try {
+            await copyTextToClipboard(report);
+            renderExportTraceSummary(t('export_trace_copied'));
+        } catch {
+            renderExportTraceSummary(t('export_trace_copy_failed'));
+        }
     }
 
     async function init() {
@@ -3490,7 +3584,8 @@
             loadSettingsIntoUI(),
             refreshActiveTabInfo(),
             loadGlossaryData(),
-            loadIconLibraryData()
+            loadIconLibraryData(),
+            refreshExportTraceSummaryUI()
         ]);
         refreshLocalizedUI();
     }

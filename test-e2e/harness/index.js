@@ -140,6 +140,7 @@ export function setupSandbox(options = {}) {
         'page-ui.js',
         'extractor.js',
         'tts-icon-describer.js',
+        'export-profiler.js',
         'tts-player.js',
         'translator.js'
     ];

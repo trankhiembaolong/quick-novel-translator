@@ -90,8 +90,6 @@ def _patch_cuda_dtype_for_colab() -> str:
             target_dtype, dtype_label = torch.float32, "float32"
         elif major >= 8:
             target_dtype, dtype_label = torch.bfloat16, "bfloat16"
-        elif major == 7:
-            target_dtype, dtype_label = torch.float16, "float16"
         else:
             target_dtype, dtype_label = torch.float32, "float32"
 
@@ -218,6 +216,82 @@ def _trim_anchor_float32(arr, sr: int):
     return arr
 
 
+def _compress_long_silences_float32(arr, sr: int):
+    """Compress dead silences (> 0.65s internal or > 0.20s leading/trailing) caused by missed EOS."""
+    import numpy as np
+
+    if arr.size == 0:
+        return arr
+    eff_sr = int(sr or 24000)
+    hop = max(160, int(round(eff_sr * 0.01)))
+    n_frames = arr.size // hop
+    if n_frames < 25:
+        return arr
+
+    frames = arr[: n_frames * hop].reshape(n_frames, hop)
+    rms_vals = np.sqrt(np.mean(frames.astype(np.float64) ** 2, axis=1))
+    is_silent = rms_vals < 0.008
+    active_idx = np.flatnonzero(~is_silent)
+    if active_idx.size == 0:
+        return arr
+
+    first_active = int(active_idx[0])
+    last_active = int(active_idx[-1])
+    edge_limit = 20
+    edge_keep = 10
+    mid_limit = 65
+    mid_left_keep = 17
+    mid_right_keep = 18
+    fade_samples = min(int(round(eff_sr * 0.005)), mid_left_keep * hop, mid_right_keep * hop)
+
+    parts = []
+    changed = False
+
+    if first_active > edge_limit:
+        parts.append(arr[(first_active - edge_keep) * hop : first_active * hop])
+        changed = True
+    elif first_active > 0:
+        parts.append(arr[: first_active * hop])
+
+    f = first_active
+    while f <= last_active:
+        if not bool(is_silent[f]):
+            start = f
+            while f <= last_active and not bool(is_silent[f]):
+                f += 1
+            parts.append(arr[start * hop : f * hop])
+        else:
+            start = f
+            while f <= last_active and bool(is_silent[f]):
+                f += 1
+            run_len = f - start
+            if run_len > mid_limit:
+                left = np.array(arr[start * hop : (start + mid_left_keep) * hop], dtype=np.float32, copy=True)
+                right = np.array(arr[(f - mid_right_keep) * hop : f * hop], dtype=np.float32, copy=True)
+                if fade_samples > 1:
+                    ramp_out = np.linspace(1.0, 0.0, fade_samples, endpoint=False, dtype=np.float32)
+                    ramp_in = np.linspace(0.0, 1.0, fade_samples, endpoint=False, dtype=np.float32)
+                    left[-fade_samples:] *= ramp_out
+                    right[:fade_samples] *= ramp_in
+                parts.append(left)
+                parts.append(right)
+                changed = True
+            else:
+                parts.append(arr[start * hop : f * hop])
+
+    tail_start = (last_active + 1) * hop
+    tail_samples = arr.size - tail_start
+    if tail_samples > edge_limit * hop:
+        parts.append(arr[tail_start : tail_start + edge_keep * hop])
+        changed = True
+    elif tail_samples > 0:
+        parts.append(arr[tail_start:])
+
+    if not changed:
+        return arr
+    return np.concatenate(parts) if parts else arr
+
+
 def _apply_fade_in_float32(arr, sr: int, fade_sec: float = 0.005):
     """Apply linear fade-in ramp over the first ``fade_sec`` seconds."""
     import numpy as np
@@ -318,6 +392,9 @@ def _render_batch_to_pcm16(
             arr = _trim_anchor_float32(arr, eff_src_sr)
             if arr.size == 0:
                 continue
+        arr = _compress_long_silences_float32(arr, eff_src_sr)
+        if arr.size == 0:
+            continue
         arr = _apply_fade_in_float32(arr, eff_src_sr, 0.005)
         processed.append(arr)
 
@@ -1348,8 +1425,8 @@ def _setup_cors_and_routes(
         temperature: float = Field(0.4, ge=0.0, le=2.0, allow_inf_nan=False)
         top_k: int = Field(12, ge=1, le=1024)
         top_p: float = Field(0.85, gt=0.0, le=1.0, allow_inf_nan=False)
-        repetition_penalty: float = Field(1.05, ge=1.0, le=2.0, allow_inf_nan=False)
-        max_chars: int = Field(380, ge=64, le=512)
+        repetition_penalty: float = Field(1.18, ge=1.0, le=2.0, allow_inf_nan=False)
+        max_chars: int = Field(256, ge=64, le=512)
         batch_size: Optional[int] = Field(default=None, ge=1, le=64)
 
     class ColabDriveExportStartRequest(BaseModel):
@@ -1371,8 +1448,8 @@ def _setup_cors_and_routes(
         temperature: float = Field(0.4, ge=0.0, le=2.0, allow_inf_nan=False)
         top_k: int = Field(12, ge=1, le=1024)
         top_p: float = Field(0.85, gt=0.0, le=1.0, allow_inf_nan=False)
-        repetition_penalty: float = Field(1.05, ge=1.0, le=2.0, allow_inf_nan=False)
-        max_chars: int = Field(380, ge=64, le=512)
+        repetition_penalty: float = Field(1.18, ge=1.0, le=2.0, allow_inf_nan=False)
+        max_chars: int = Field(256, ge=64, le=512)
         batch_size: Optional[int] = Field(default=None, ge=1, le=64)
 
     class ColabDriveExportFinalizeRequest(BaseModel):

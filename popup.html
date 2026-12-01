@@ -475,6 +475,11 @@
                         <input type="checkbox" id="settings-debug-log">
                         <span data-i18n="settings_debug_log">Bật log debug chi tiết</span>
                     </label>
+                    <p id="export-trace-summary" class="muted" hidden></p>
+                    <div class="btn-row">
+                        <button id="btn-download-export-trace" class="btn btn-secondary btn-sm" type="button" data-i18n="btn_download_export_trace">📊 Tải log hiệu năng (.json)</button>
+                        <button id="btn-copy-export-report" class="btn btn-secondary btn-sm" type="button" data-i18n="btn_copy_export_report">📋 Copy báo cáo nghẽn</button>
+                    </div>
                 </div>
             </details>
 
@@ -538,6 +543,7 @@
     <script src="url-validator.js"></script>
     <script src="glossary-utils.js"></script>
     <script src="tts-icon-describer.js"></script>
+    <script src="export-profiler.js"></script>
     <script src="popup.js"></script>
 </body>
 

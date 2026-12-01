@@ -8,10 +8,10 @@
     const EXPORT_MAX_CHUNK_CHARS = 210;
     const EXPORT_CONCURRENCY = 3;
     const COLAB_TIER_CONFIG = {
-        T4: { tier: 'T4', workers: 6, maxChunkChars: 300 },
-        L4: { tier: 'L4', workers: 8, maxChunkChars: 320 },
-        A100: { tier: 'A100', workers: 12, maxChunkChars: 350 },
-        auto: { tier: 'auto', workers: 6, maxChunkChars: 300, maxAutoWorkers: 12 }
+        T4: { tier: 'T4', workers: 6, maxChunkChars: 220 },
+        L4: { tier: 'L4', workers: 8, maxChunkChars: 240 },
+        A100: { tier: 'A100', workers: 12, maxChunkChars: 240 },
+        auto: { tier: 'auto', workers: 6, maxChunkChars: 220, maxAutoWorkers: 12 }
     };
     const DEFAULT_DOWNLOAD_MINUTES = 30;
     const MAX_EXPORT_CHAPTERS = 30;
@@ -61,13 +61,34 @@
         }
         return defaultBatch;
     }
+
+    function splitSegmentsIntoBalancedBatches(segments, maxBatchSize = 16) {
+        const list = Array.isArray(segments) ? segments : [];
+        const total = list.length;
+        if (total === 0) return [];
+        const cap = Math.max(1, Math.min(32, Math.floor(Number(maxBatchSize) || 16)));
+        const batchCount = Math.ceil(total / cap);
+        const baseSize = Math.floor(total / batchCount);
+        const extra = total % batchCount;
+        const batches = [];
+        let start = 0;
+        for (let i = 0; i < batchCount; i++) {
+            const size = baseSize + (i < extra ? 1 : 0);
+            batches.push({
+                start,
+                texts: list.slice(start, start + size).map((seg) => (typeof seg === 'string' ? seg : seg.text))
+            });
+            start += size;
+        }
+        return batches;
+    }
     const MAX_CHUNK_CHARS = 240;
     const FIRST_CHUNK_PREROLL_SEC = 0.04;
     const CONTINUATION_PREROLL_SEC = 0.015;
     const WSOLA_LEAD_PAD_SEC = 0.025;
-    const PREFETCH_AHEAD_COUNT = 2;
-    const MIN_PREFETCH_CHARS = 220;
-    const MAX_PREFETCH_SEGMENTS = 3;
+    const PREFETCH_AHEAD_COUNT = 3;
+    const MIN_PREFETCH_CHARS = 360;
+    const MAX_PREFETCH_SEGMENTS = 5;
     const ANCHOR_PREFIX = 'Một. ';
 
     function formatTtsInputText(text) {
@@ -217,6 +238,103 @@
         };
     }
 
+    /**
+     * Nén các khoảng lặng chết kéo dài (> 0.65s ở giữa hoặc > 0.20s ở hai đầu)
+     * do model trượt EOS trong chế độ batch export, tránh tiếng khựng vài giây.
+     */
+    function compressLongSilencesFloat32(samples, sampleRate = EXPORT_SAMPLE_RATE) {
+        if (!samples || samples.length === 0) return samples;
+        const sr = sampleRate || EXPORT_SAMPLE_RATE;
+        const hop = Math.max(160, Math.round(sr * 0.01));
+        const nFrames = Math.floor(samples.length / hop);
+        if (nFrames < 25) return samples;
+
+        const rmsThresh = 0.008;
+        const isSilent = new Uint8Array(nFrames);
+        let firstActive = -1;
+        let lastActive = -1;
+        for (let f = 0; f < nFrames; f++) {
+            const base = f * hop;
+            let sum = 0;
+            for (let k = 0; k < hop; k++) {
+                const v = samples[base + k];
+                sum += v * v;
+            }
+            if (Math.sqrt(sum / hop) < rmsThresh) {
+                isSilent[f] = 1;
+            } else {
+                if (firstActive === -1) firstActive = f;
+                lastActive = f;
+            }
+        }
+        if (firstActive === -1) return samples;
+
+        const edgeLimit = 20;
+        const edgeKeep = 10;
+        const midLimit = 65;
+        const midLeftKeep = 17;
+        const midRightKeep = 18;
+        const fadeSamples = Math.min(Math.round(sr * 0.005), midLeftKeep * hop, midRightKeep * hop);
+
+        const parts = [];
+        let changed = false;
+
+        if (firstActive > edgeLimit) {
+            parts.push(samples.subarray((firstActive - edgeKeep) * hop, firstActive * hop));
+            changed = true;
+        } else if (firstActive > 0) {
+            parts.push(samples.subarray(0, firstActive * hop));
+        }
+
+        let f = firstActive;
+        while (f <= lastActive) {
+            if (!isSilent[f]) {
+                const start = f;
+                while (f <= lastActive && !isSilent[f]) f += 1;
+                parts.push(samples.subarray(start * hop, f * hop));
+            } else {
+                const start = f;
+                while (f <= lastActive && isSilent[f]) f += 1;
+                const runLen = f - start;
+                if (runLen > midLimit) {
+                    const left = new Float32Array(samples.subarray(start * hop, (start + midLeftKeep) * hop));
+                    const right = new Float32Array(samples.subarray((f - midRightKeep) * hop, f * hop));
+                    if (fadeSamples > 1) {
+                        const lOff = left.length - fadeSamples;
+                        for (let k = 0; k < fadeSamples; k++) {
+                            left[lOff + k] *= 1 - (k / fadeSamples);
+                            right[k] *= k / fadeSamples;
+                        }
+                    }
+                    parts.push(left, right);
+                    changed = true;
+                } else {
+                    parts.push(samples.subarray(start * hop, f * hop));
+                }
+            }
+        }
+
+        const tailStartSample = (lastActive + 1) * hop;
+        const tailSamples = samples.length - tailStartSample;
+        if (tailSamples > edgeLimit * hop) {
+            parts.push(samples.subarray(tailStartSample, tailStartSample + edgeKeep * hop));
+            changed = true;
+        } else if (tailSamples > 0) {
+            parts.push(samples.subarray(tailStartSample));
+        }
+
+        if (!changed) return samples;
+        let outLen = 0;
+        for (let i = 0; i < parts.length; i++) outLen += parts[i].length;
+        const out = new Float32Array(outLen);
+        let pos = 0;
+        for (let i = 0; i < parts.length; i++) {
+            out.set(parts[i], pos);
+            pos += parts[i].length;
+        }
+        return out;
+    }
+
     function getIconDescriber() {
         return global.STV_IconDescriber || (typeof globalThis !== 'undefined' ? globalThis.STV_IconDescriber : null) || null;
     }
@@ -294,9 +412,9 @@
     }
 
     const SAMPLING_PROFILES = {
-        balanced: { temperature: 0.4, top_k: 12, top_p: 0.85, repetition_penalty: 1.05, max_chars: 280 },
-        strict: { temperature: 0.25, top_k: 8, top_p: 0.8, repetition_penalty: 1.05, max_chars: 280 },
-        natural: { temperature: 0.8, top_k: 25, top_p: 0.95, repetition_penalty: 1.05, max_chars: 280 }
+        balanced: { temperature: 0.4, top_k: 12, top_p: 0.85, repetition_penalty: 1.18, max_chars: 256 },
+        strict: { temperature: 0.25, top_k: 8, top_p: 0.8, repetition_penalty: 1.18, max_chars: 256 },
+        natural: { temperature: 0.8, top_k: 25, top_p: 0.95, repetition_penalty: 1.18, max_chars: 256 }
     };
 
     function getSamplingParams(profileName) {
@@ -974,7 +1092,7 @@
         } else {
             base = {
                 pace: 'natural',
-                lookaheadChapters: 2,
+                lookaheadChapters: 3,
                 waveMaxChapters: 1,
                 initialDelayMinMs: 1800,
                 initialDelayMaxMs: 3200,
@@ -982,7 +1100,7 @@
                 maxGapMs: 8500,
                 settleJitterMinMs: 600,
                 settleJitterMaxMs: 1500,
-                maxTranslateConcurrency: 2
+                maxTranslateConcurrency: 3
             };
         }
         if (override && typeof override === 'object') {
@@ -1037,6 +1155,7 @@
         WSOLAProcessor,
         ContinuousResampler,
         createAnchorTrimmer,
+        compressLongSilencesFloat32,
         float32ToInt16,
         buildWavHeader,
         encodeWavFromInt16Chunks,
@@ -1052,7 +1171,8 @@
         COLAB_TIER_CONFIG,
         getColabGpuExportConfig,
         COLAB_BATCH_SIZE_BY_TIER,
-        getColabGpuBatchSize
+        getColabGpuBatchSize,
+        splitSegmentsIntoBalancedBatches
     };
     global.splitLongTextForTTS = splitLongTextForTTS;
     global.cleanTextForSpeech = cleanTextForSpeech;
@@ -1540,6 +1660,40 @@
         activePreloadPorts: new Set(),
         abortRejects: new Set()
     };
+
+    let activeExportTrace = null;
+    let lastCompletedExportTrace = null;
+
+    function getExportProfiler() {
+        return global.STV_ExportProfiler || null;
+    }
+
+    function getPerfNow() {
+        const profiler = getExportProfiler();
+        if (profiler && typeof profiler.nowPerf === 'function') {
+            return profiler.nowPerf();
+        }
+        if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+            return performance.now();
+        }
+        return Date.now();
+    }
+
+    function roundTraceMs(n) {
+        const num = Number(n);
+        if (!Number.isFinite(num) || num < 0) return 0;
+        return Math.round(num * 100) / 100;
+    }
+
+    function playerStartSpan(stage, name, meta = {}) {
+        if (!activeExportTrace) return null;
+        return activeExportTrace.startSpan(stage, name, meta);
+    }
+
+    function playerTraceEvent(stage, name, meta = {}) {
+        if (!activeExportTrace) return null;
+        return activeExportTrace.event(stage, name, meta);
+    }
 
     function ttsLog(...args) {
         if (!state.debugLog) return;
@@ -3103,7 +3257,7 @@
         };
     }
 
-    function scheduleAiIconResolution(segments, runId, { isExport = false, timeoutMs = 6000 } = {}) {
+    function scheduleAiIconResolution(segments, runId, { isExport = false, timeoutMs = 6000, chapter = null } = {}) {
         if (!Array.isArray(segments) || segments.length === 0) return Promise.resolve();
         const describer = getIconDescriber();
         const pendingIndices = [];
@@ -3169,7 +3323,11 @@
                         action: 'resolve_tts_icons',
                         style: state.iconStyle || 'tagged',
                         lang: batchLang,
-                        items
+                        items,
+                        ...(isExport && exportState.exportSessionId ? {
+                            exportSessionId: exportState.exportSessionId,
+                            chapter
+                        } : {})
                     }, (resp) => {
                         if (settled) return;
                         void chrome?.runtime?.lastError;
@@ -3219,6 +3377,30 @@
         });
 
         return Promise.all(batchPromises);
+    }
+
+    function scheduleUnthrottledTask(fn) {
+        if (typeof MessageChannel === 'function') {
+            const ch = new MessageChannel();
+            let cancelled = false;
+            ch.port1.onmessage = () => {
+                ch.port1.onmessage = null;
+                ch.port1.close();
+                ch.port2.close();
+                if (!cancelled) fn();
+            };
+            ch.port2.postMessage(null);
+            return () => {
+                cancelled = true;
+                try {
+                    ch.port1.onmessage = null;
+                    ch.port1.close();
+                    ch.port2.close();
+                } catch {}
+            };
+        }
+        const id = setTimeout(fn, 0);
+        return () => clearTimeout(id);
     }
 
     function playSegment(index, runId, { seamless = false } = {}) {
@@ -3294,8 +3476,8 @@
             ? CONTINUATION_PREROLL_SEC
             : (seamless ? 0.025 : FIRST_CHUNK_PREROLL_SEC);
         const targetPrebufferSec = state.speed <= 1.05
-            ? 0.22
-            : Math.min(1.10, 0.25 + (state.speed - 1.0) * 1.0);
+            ? 0.32
+            : Math.min(1.20, 0.35 + (state.speed - 1.0) * 1.0);
 
         const session = {
             index,
@@ -3324,12 +3506,13 @@
             interruptedWhilePaused: false,
             finishedHandled: false,
             feedGen: 0,
-            feedTimer: null,
+            cancelFeedTask: null,
             cancelAsyncFeed() {
                 this.feedGen += 1;
-                if (this.feedTimer) {
-                    clearTimeout(this.feedTimer);
-                    this.feedTimer = null;
+                if (typeof this.cancelFeedTask === 'function') {
+                    const cancel = this.cancelFeedTask;
+                    this.cancelFeedTask = null;
+                    cancel();
                 }
             },
             ensureAnchorTrimmer(sr) {
@@ -3543,7 +3726,7 @@
                 }
 
                 const pumpNextSlice = () => {
-                    session.feedTimer = null;
+                    session.cancelFeedTask = null;
                     if (session.feedGen !== myFeedGen || session.runId !== state.runId || state.currentSession !== session || state.isPaused) {
                         return;
                     }
@@ -3551,10 +3734,10 @@
                     if (chunkIdx >= session.rawChunks.length) {
                         finishAsyncFeed();
                     } else {
-                        session.feedTimer = setTimeout(pumpNextSlice, 0);
+                        session.cancelFeedTask = scheduleUnthrottledTask(pumpNextSlice);
                     }
                 };
-                session.feedTimer = setTimeout(pumpNextSlice, 0);
+                session.cancelFeedTask = scheduleUnthrottledTask(pumpNextSlice);
                 return;
             }
 
@@ -4258,7 +4441,8 @@
                     action: 'check_captcha_verification_tab',
                     url: targetUrl,
                     exportSessionId,
-                    verifyTabId
+                    verifyTabId,
+                    ...(exportState.verificationChapter ? { chapter: exportState.verificationChapter } : {})
                 }, (resp) => {
                     if (chrome.runtime.lastError) {
                         resolve({ ok: false, error: chrome.runtime.lastError.message });
@@ -4282,7 +4466,8 @@
                     action: 'open_captcha_verification_tab',
                     url: exportState.verificationUrl,
                     exportSessionId: exportState.exportSessionId,
-                    autoFocus: true
+                    autoFocus: true,
+                    ...(exportState.verificationChapter ? { chapter: exportState.verificationChapter } : {})
                 }, (resp) => {
                     if (chrome.runtime.lastError || !resp || !resp.ok) {
                         resolve({ ok: false, error: resp?.error || chrome.runtime.lastError?.message || 'open_verification_failed' });
@@ -4533,7 +4718,8 @@
                     action: 'vieneu_check_health',
                     serverUrl: targetServerUrl,
                     apiKey: state.apiKey,
-                    isColab: true
+                    isColab: true,
+                    ...(leaseId ? { exportSessionId: leaseId } : {})
                 }, (resp) => {
                     if (chrome.runtime.lastError || !resp || !resp.ok) {
                         resolve(null);
@@ -4555,6 +4741,12 @@
                 && (!Array.isArray(health?.batch_codecs) || health.batch_codecs.includes('opus'))
             );
             exportState.batchSize = getColabGpuBatchSize(state.colabGpuTier, health);
+            if (activeExportTrace && health) {
+                activeExportTrace.setMeta({
+                    gpuName: health.gpu_name || '',
+                    modelDtype: health.model_dtype || ''
+                });
+            }
             const gpuLabel = (health && health.gpu_name) ? health.gpu_name : colabCfg.tier;
             if (exportState.useColabDriveExport) {
                 updatePlayerUI(
@@ -4583,7 +4775,8 @@
                     mode: 'export',
                     leaseId,
                     workers: colabCfg.workers,
-                    gpuTier: colabCfg.tier
+                    gpuTier: colabCfg.tier,
+                    ...(leaseId ? { exportSessionId: leaseId } : {})
                 }, (resp) => {
                     if (chrome.runtime.lastError || !resp || !resp.ok) {
                         resolve(null);
@@ -4614,7 +4807,8 @@
                 apiKey: state.apiKey,
                 mode: 'export',
                 leaseId,
-                workers: EXPORT_CONCURRENCY
+                workers: EXPORT_CONCURRENCY,
+                ...(leaseId ? { exportSessionId: leaseId } : {})
             }, (resp) => {
                 if (chrome.runtime.lastError || !resp || !resp.ok) {
                     resolve(null);
@@ -4631,7 +4825,8 @@
         const health = await new Promise((resolve) => {
             chrome.runtime.sendMessage({
                 action: 'vieneu_check_health',
-                serverUrl: targetServerUrl
+                serverUrl: targetServerUrl,
+                ...(leaseId ? { exportSessionId: leaseId } : {})
             }, (resp) => {
                 if (chrome.runtime.lastError || !resp || !resp.ok) {
                     resolve(null);
@@ -4705,10 +4900,16 @@
      * when exporting WAV from an untranslated page with a configured translation API key.
      */
     async function ensureCurrentChapterTranslatedForExport(exportRunId, options = {}) {
+        const notifyStarted = () => {
+            if (typeof options.onTranslationStarted === 'function') {
+                try { options.onTranslationStarted(); } catch {}
+            }
+        };
         const hadActiveTranslation = Boolean(global.STV_translationState && global.STV_translationState.active);
         if (hadActiveTranslation) {
             exportState.waitingTranslation = true;
             updatePlayerUI();
+            notifyStarted();
             await waitForActiveTranslation(exportRunId);
             exportState.waitingTranslation = false;
             updatePlayerUI();
@@ -4769,6 +4970,7 @@
 
         if (global.STV_translationState && global.STV_translationState.active) {
             updatePlayerUI();
+            notifyStarted();
             await waitForActiveTranslation(exportRunId);
         }
 
@@ -4816,7 +5018,9 @@
         const {
             preserveOtherPreloads = false,
             exportSessionId = '',
-            maxDisconnectRetries = 2
+            maxDisconnectRetries = 2,
+            chapter = null,
+            onAttemptMeta = null
         } = opts || {};
 
         const connectAndWaitOnce = () => new Promise((resolve, reject) => {
@@ -4829,7 +5033,8 @@
                 url: targetUrl,
                 mode,
                 preserveOtherPreloads,
-                exportSessionId
+                exportSessionId,
+                ...(chapter != null ? { chapter } : {})
             }, (resp) => {
                 if (chrome.runtime.lastError || !resp || !resp.ok) {
                     reject(new Error(resp?.error || chrome.runtime.lastError?.message || 'Preload failed'));
@@ -4926,12 +5131,17 @@
             });
         });
 
+        let disconnectRetries = 0;
         for (let attempt = 0; attempt <= maxDisconnectRetries; attempt++) {
             if (exportState.runId !== exportRunId || exportState.aborted || exportState.savePartialRequested) {
                 throw new Error(exportState.savePartialRequested ? 'EXPORT_SAVE_PARTIAL' : 'EXPORT_ABORTED');
             }
             try {
-                return await connectAndWaitOnce();
+                const res = await connectAndWaitOnce();
+                if (typeof onAttemptMeta === 'function') {
+                    try { onAttemptMeta({ disconnectRetries, rateLimited: Boolean(res?.rateLimited) }); } catch {}
+                }
+                return res;
             } catch (err) {
                 const canRetry = Boolean(
                     err?.disconnectRetryable &&
@@ -4940,7 +5150,13 @@
                     !exportState.savePartialRequested &&
                     exportState.runId === exportRunId
                 );
-                if (!canRetry) throw err;
+                if (!canRetry) {
+                    if (typeof onAttemptMeta === 'function') {
+                        try { onAttemptMeta({ disconnectRetries, rateLimited: Boolean(err?.rateLimited) }); } catch {}
+                    }
+                    throw err;
+                }
+                disconnectRetries += 1;
                 const retryDelayMs = attempt === 0 ? 400 : 1000;
                 ttsLog(`stv-preload-stream disconnected, retrying (${attempt + 1}/${maxDisconnectRetries}) in ${retryDelayMs}ms`);
                 await abortableExportDelay(retryDelayMs, exportRunId);
@@ -4965,6 +5181,7 @@
         initialConcurrency = DEFAULT_EXPORT_TRANSLATE_CONCURRENCY,
         exportFetchPace = DEFAULT_EXPORT_FETCH_PACE,
         exportPaceOverride = null,
+        initialExternalActiveTranslations = 0,
         onRequestCaptchaVerification = null
     }) {
         let stopped = false;
@@ -4975,11 +5192,14 @@
         let currentRenderingEstSec = Math.max(0, Number(ch1EstSec) || 0);
         let consumedCount = 0;
         let probeTerminalError = null;
-        let pumpPromise = null;
-        let pumpDirty = false;
+        let probePumpPromise = null;
+        let probePumpDirty = false;
         let lastProbeCompletedAt = 0;
         let captchaEncountered = false;
+        let externalActiveTranslations = Math.max(0, Math.floor(Number(initialExternalActiveTranslations) || 0));
         const slots = [];
+        const translationQueue = [];
+        const busyWorkerIds = new Set();
         const structureWaiters = new Set();
 
         const isAborted = () => Boolean(
@@ -4991,6 +5211,22 @@
 
         const getActivePaceProfile = () => getExportFetchPaceProfile(exportFetchPace, captchaEncountered, exportPaceOverride);
         const getBufferedAheadCount = () => Math.max(0, slots.length - consumedCount);
+        const getEffectiveBufferedAheadCount = () => getBufferedAheadCount() + externalActiveTranslations;
+        const getMaxTranslationWorkers = () => {
+            const maxPaceConc = Math.max(1, getActivePaceProfile().maxTranslateConcurrency || 1);
+            const totalAllowed = Math.min(currentConcurrency, maxPaceConc);
+            return Math.max(0, totalAllowed - externalActiveTranslations);
+        };
+        const getPendingOrActiveTranslationCount = () => {
+            let count = 0;
+            for (let i = consumedCount; i < slots.length; i++) {
+                const st = slots[i].translationState;
+                if (st === 'probed' || st === 'translating') {
+                    count += 1;
+                }
+            }
+            return count;
+        };
         const markCaptchaEncountered = () => {
             captchaEncountered = true;
             exportState.captchaEncountered = true;
@@ -5035,18 +5271,28 @@
             if (isAborted() || probeTerminalError) return false;
             if (!cursorUrl) return false;
             if (1 + slots.length >= MAX_EXPORT_CHAPTERS) return false;
-            if (getBufferedAheadCount() >= getActivePaceProfile().lookaheadChapters) return false;
+            if (renderedCompletedSec >= targetSeconds) return false;
+            const profile = getActivePaceProfile();
+            if (getEffectiveBufferedAheadCount() >= profile.lookaheadChapters) return false;
+            if (profile.waveMaxChapters <= 1) {
+                const maxWorkers = getMaxTranslationWorkers();
+                if (maxWorkers <= 0) return false;
+                if (getPendingOrActiveTranslationCount() >= maxWorkers) return false;
+            } else if (translationQueue.length > 0) {
+                return false;
+            }
             return getProjectedSec() < targetSeconds * EXPORT_PROBE_BUFFER_RATIO;
         };
 
         const stepDownConcurrency = () => {
             if (currentConcurrency > 1) {
                 currentConcurrency -= 1;
+                playerTraceEvent('pipeline', 'concurrency_step_down', { newConcurrency: currentConcurrency });
                 ttsLog(`Stepping down parallel export translation concurrency to ${currentConcurrency}`);
             }
         };
 
-        const probeOneChapter = (url) => new Promise((resolve) => {
+        const probeOneChapter = (url, chapNum = null) => new Promise((resolve) => {
             if (!isExtensionAlive()) {
                 resolve({ ok: false, error: 'Extension context unavailable' });
                 return;
@@ -5055,7 +5301,8 @@
                 chrome.runtime.sendMessage({
                     action: 'probe_chapter_raw',
                     url,
-                    exportSessionId
+                    exportSessionId,
+                    ...(chapNum != null ? { chapter: chapNum } : {})
                 }, (resp) => {
                     if (chrome.runtime.lastError) {
                         resolve({ ok: false, error: chrome.runtime.lastError.message || 'probe_chapter_raw failed' });
@@ -5075,22 +5322,51 @@
                 !isAborted() &&
                 cursorUrl &&
                 waveSlots.length < getActivePaceProfile().waveMaxChapters &&
-                getBufferedAheadCount() < getActivePaceProfile().lookaheadChapters &&
+                getEffectiveBufferedAheadCount() < getActivePaceProfile().lookaheadChapters &&
+                (getActivePaceProfile().waveMaxChapters > 1 || getPendingOrActiveTranslationCount() < getMaxTranslationWorkers()) &&
                 waveRawChars < EXPORT_WAVE_MAX_RAW_CHARS &&
                 (1 + slots.length) < MAX_EXPORT_CHAPTERS &&
                 getProjectedSec() < targetSeconds * EXPORT_PROBE_BUFFER_RATIO
             ) {
                 const profile = getActivePaceProfile();
+                const targetChapNum = 2 + slots.length;
                 const waitMs = (profile.pace === 'fast' && waveSlots.length === 0)
                     ? 0
                     : computeNaturalProbeDelayMs(profile, lastProbeCompletedAt, Date.now());
                 if (waitMs > 0) {
-                    await abortableExportDelay(waitMs, exportRunId);
+                    const paceSpan = playerStartSpan('player_pace_delay', `Pace delay (${profile.pace})`, {
+                        chapter: targetChapNum,
+                        pace: profile.pace,
+                        waitMs,
+                        bufferedAhead: getBufferedAheadCount(),
+                        lookaheadChapters: profile.lookaheadChapters,
+                        waveMaxChapters: profile.waveMaxChapters
+                    });
+                    try {
+                        await abortableExportDelay(waitMs, exportRunId);
+                        if (paceSpan) paceSpan.end();
+                    } catch (delayErr) {
+                        if (paceSpan) paceSpan.fail(delayErr);
+                        throw delayErr;
+                    }
                     if (isAborted()) break;
                 }
                 const target = cursorUrl;
-                let resp = await probeOneChapter(target);
+                const probeSpan = playerStartSpan('player_probe_chapter', `Probe Ch${targetChapNum}`, {
+                    chapter: targetChapNum,
+                    url: target
+                });
+                let resp = await probeOneChapter(target, targetChapNum);
                 lastProbeCompletedAt = Date.now();
+                if (probeSpan) {
+                    probeSpan.end({
+                        ok: Boolean(resp?.ok),
+                        captchaRequired: Boolean(resp?.captchaRequired),
+                        rawChars: Array.isArray(resp?.origChunks) ? resp.origChunks.join('\n').length : 0,
+                        alreadyReady: Boolean(resp?.alreadyReady),
+                        alreadyTranslating: Boolean(resp?.alreadyTranslating)
+                    });
+                }
                 if (isAborted()) break;
 
                 if (resp && resp.captchaRequired) {
@@ -5100,7 +5376,19 @@
                         break;
                     }
                     while (!isAborted()) {
-                        const verifyRes = await onRequestCaptchaVerification(target, 2 + slots.length);
+                        const capSpan = playerStartSpan('player_captcha_wait', `CAPTCHA Ch${targetChapNum}`, {
+                            chapter: targetChapNum,
+                            url: target,
+                            foreground: false
+                        });
+                        let verifyRes;
+                        try {
+                            verifyRes = await onRequestCaptchaVerification(target, targetChapNum);
+                            if (capSpan) capSpan.end({ status: verifyRes?.status || '' });
+                        } catch (capErr) {
+                            if (capSpan) capSpan.fail(capErr);
+                            throw capErr;
+                        }
                         if (isAborted()) break;
                         if (
                             verifyRes &&
@@ -5119,8 +5407,19 @@
                             lastProbeCompletedAt = Date.now();
                             break;
                         }
-                        resp = await probeOneChapter(target);
+                        const retryProbeSpan = playerStartSpan('player_probe_chapter', `Re-probe Ch${targetChapNum}`, {
+                            chapter: targetChapNum,
+                            url: target,
+                            afterCaptcha: true
+                        });
+                        resp = await probeOneChapter(target, targetChapNum);
                         lastProbeCompletedAt = Date.now();
+                        if (retryProbeSpan) {
+                            retryProbeSpan.end({
+                                ok: Boolean(resp?.ok),
+                                captchaRequired: Boolean(resp?.captchaRequired)
+                            });
+                        }
                         if (isAborted()) break;
                         if (!resp || !resp.captchaRequired) {
                             break;
@@ -5183,10 +5482,20 @@
                 s.origChunks.length > 0
             );
             if (preloadMode !== 'translate' || unready.length < 2 || isAborted() || !isExtensionAlive()) {
+                playerTraceEvent('glossary_pre_extract_skipped', 'glossary_pre_extract_skipped', {
+                    chapter: waveSlots[0]?.chapterNumber ?? null,
+                    reason: preloadMode !== 'translate' ? 'mode_tts_only' : (unready.length < 2 ? 'wave_lt_2' : 'aborted'),
+                    unreadyCount: unready.length,
+                    waveCount: waveSlots.length
+                });
                 return;
             }
             exportState.preExtractingGlossary = true;
             updatePlayerUI();
+            const glossSpan = playerStartSpan('player_glossary_pre_extract', 'Pre-extract glossary', {
+                chapter: unready[0]?.chapterNumber ?? null,
+                chapterCount: unready.length
+            });
             try {
                 const res = await new Promise((resolve) => {
                     try {
@@ -5214,6 +5523,18 @@
                 }
                 if (res && !res.ok) {
                     ttsLog('Wave pre-extract glossary skipped/failed:', res.error);
+                    if (glossSpan) {
+                        glossSpan.fail(res.error || 'failed', {
+                            rateLimited: Boolean(res.rateLimited),
+                            timedOut: Boolean(res.timedOut)
+                        });
+                    }
+                } else if (glossSpan) {
+                    glossSpan.end({
+                        addedCount: Number(res?.addedCount) || 0,
+                        updated: Boolean(res?.updated),
+                        skipped: Boolean(res?.skipped)
+                    });
                 }
             } finally {
                 exportState.preExtractingGlossary = false;
@@ -5221,17 +5542,21 @@
             }
         };
 
-        const translateWaveSlots = async (waveSlots) => {
-            let queueIdx = 0;
-            const maxPaceConc = Math.max(1, getActivePaceProfile().maxTranslateConcurrency || 1);
-            const workerTotal = Math.min(currentConcurrency, maxPaceConc, waveSlots.length);
+        const pickFreeWorkerId = () => {
+            let id = 0;
+            while (busyWorkerIds.has(id)) id += 1;
+            return id;
+        };
 
-            const runWorker = async (workerIdx) => {
-                while (!isAborted()) {
-                    if (workerIdx >= currentConcurrency) return;
-                    if (renderedCompletedSec >= targetSeconds) return;
-                    const slot = waveSlots[queueIdx++];
-                    if (!slot) return;
+        const runTranslationWorker = async (workerIdx) => {
+            try {
+                while (!isAborted() && renderedCompletedSec < targetSeconds) {
+                    if (busyWorkerIds.size > getMaxTranslationWorkers()) break;
+                    const slot = translationQueue.shift();
+                    if (!slot) break;
+                    if (translationQueue.length === 0) {
+                        maybeProbePump();
+                    }
                     if (
                         slot.translationState === 'ready' ||
                         slot.translationState === 'error' ||
@@ -5242,10 +5567,19 @@
 
                     slot.translationState = 'translating';
                     while (!isAborted()) {
+                        const transSpan = playerStartSpan('player_translate_chapter', `Translate Ch${slot.chapterNumber}`, {
+                            chapter: slot.chapterNumber,
+                            url: slot.url,
+                            workerIdx,
+                            concurrency: currentConcurrency
+                        });
+                        let attemptMeta = { disconnectRetries: 0, rateLimited: false };
                         try {
                             const data = await fetchAndTranslateChapterForExport(slot.url, preloadMode, exportRunId, {
                                 preserveOtherPreloads: true,
-                                exportSessionId
+                                exportSessionId,
+                                chapter: slot.chapterNumber,
+                                onAttemptMeta: (m) => { attemptMeta = m || attemptMeta; }
                             });
                             slot.data = data;
                             slot.origChunks = null;
@@ -5253,19 +5587,48 @@
                             if (data && data.rateLimited) {
                                 stepDownConcurrency();
                             }
+                            if (transSpan) {
+                                transSpan.end({
+                                    disconnectRetries: attemptMeta.disconnectRetries || 0,
+                                    rateLimited: Boolean(data?.rateLimited),
+                                    outputChars: data?.fullText ? data.fullText.length : 0
+                                });
+                            }
                             if (!slot.probeSupported && data?.nextUrl && !cursorUrl && !isAborted()) {
                                 slot.nextUrl = data.nextUrl;
                                 cursorUrl = data.nextUrl;
-                                pumpDirty = true;
+                                probePumpDirty = true;
                             }
                             exportState.translatedChapters = 1 + slots.filter((s) => s.translationState === 'ready').length;
                             updatePlayerUI();
                             slot.resolve(data);
                             break;
                         } catch (err) {
+                            if (transSpan) {
+                                transSpan.fail(err, {
+                                    disconnectRetries: attemptMeta.disconnectRetries || 0,
+                                    rateLimited: Boolean(err?.rateLimited),
+                                    captchaRequired: Boolean(err?.captchaRequired)
+                                });
+                            }
                             if (err?.captchaRequired && !isAborted() && typeof onRequestCaptchaVerification === 'function') {
                                 markCaptchaEncountered();
-                                await onRequestCaptchaVerification(err.targetUrl || slot.url, slot.chapterNumber);
+                                const capSpan = playerStartSpan('player_captcha_wait', `CAPTCHA Ch${slot.chapterNumber}`, {
+                                    chapter: slot.chapterNumber,
+                                    url: err.targetUrl || slot.url,
+                                    foreground: false
+                                });
+                                try {
+                                    await onRequestCaptchaVerification(err.targetUrl || slot.url, slot.chapterNumber);
+                                    if (capSpan) capSpan.end();
+                                } catch (capErr) {
+                                    if (capSpan) capSpan.fail(capErr);
+                                    slot.error = capErr;
+                                    slot.origChunks = null;
+                                    slot.translationState = isAborted() ? 'cancelled' : 'error';
+                                    slot.reject(capErr);
+                                    return;
+                                }
                                 if (isAborted()) {
                                     const abortErr = new Error(exportState.savePartialRequested ? 'EXPORT_SAVE_PARTIAL' : 'EXPORT_ABORTED');
                                     slot.error = abortErr;
@@ -5289,22 +5652,50 @@
                             break;
                         }
                     }
+                    maybeProbePump();
                 }
-            };
-
-            await Promise.all(Array.from({ length: workerTotal }, (_, idx) => runWorker(idx)));
+            } finally {
+                busyWorkerIds.delete(workerIdx);
+                if (!isAborted() && translationQueue.length > 0) {
+                    ensureTranslateWorkers();
+                }
+                maybeProbePump();
+            }
         };
 
-        const maybePump = () => {
+        function ensureTranslateWorkers() {
+            while (
+                !isAborted() &&
+                renderedCompletedSec < targetSeconds &&
+                translationQueue.length > 0 &&
+                busyWorkerIds.size < getMaxTranslationWorkers()
+            ) {
+                const workerIdx = pickFreeWorkerId();
+                busyWorkerIds.add(workerIdx);
+                runTranslationWorker(workerIdx).catch(() => {});
+            }
+        }
+
+        const enqueueSlotsForTranslation = (waveSlots) => {
+            if (!Array.isArray(waveSlots) || waveSlots.length === 0) return;
+            for (const slot of waveSlots) {
+                if (slot && slot.translationState === 'probed') {
+                    translationQueue.push(slot);
+                }
+            }
+            ensureTranslateWorkers();
+        };
+
+        function maybeProbePump() {
             if (isAborted() || !needsMoreChapters()) return;
-            if (pumpPromise) {
-                pumpDirty = true;
+            if (probePumpPromise) {
+                probePumpDirty = true;
                 return;
             }
-            pumpPromise = (async () => {
+            probePumpPromise = (async () => {
                 try {
                     do {
-                        pumpDirty = false;
+                        probePumpDirty = false;
                         if (!needsMoreChapters()) break;
 
                         exportState.probingChapters = true;
@@ -5316,8 +5707,8 @@
                         await runWavePreExtractGlossary(waveSlots);
                         if (isAborted()) break;
 
-                        await translateWaveSlots(waveSlots);
-                    } while (!isAborted() && (pumpDirty || needsMoreChapters()));
+                        enqueueSlotsForTranslation(waveSlots);
+                    } while (!isAborted() && (probePumpDirty || needsMoreChapters()));
                 } catch (err) {
                     if (!isAborted() && err?.message !== 'EXPORT_ABORTED' && err?.message !== 'EXPORT_SAVE_PARTIAL') {
                         probeTerminalError = err;
@@ -5325,15 +5716,16 @@
                 } finally {
                     exportState.probingChapters = false;
                     exportState.preExtractingGlossary = false;
-                    pumpPromise = null;
+                    probePumpPromise = null;
                     notifyStructure();
                 }
             })();
-        };
+        }
 
         const stop = (keepReady = true) => {
             if (stopped) return;
             stopped = true;
+            translationQueue.length = 0;
             exportState.probingChapters = false;
             exportState.preExtractingGlossary = false;
             for (const slot of slots) {
@@ -5356,6 +5748,23 @@
             }
         };
 
+        const setCh1Estimate = (sec) => {
+            if (consumedCount === 0 && renderedCompletedSec === 0) {
+                currentRenderingEstSec = Math.max(0, Number(sec) || 0);
+            }
+            if (renderedCompletedSec >= targetSeconds) {
+                stop(true);
+                return;
+            }
+            maybeProbePump();
+        };
+
+        const setExternalActiveTranslations = (count) => {
+            externalActiveTranslations = Math.max(0, Math.floor(Number(count) || 0));
+            ensureTranslateWorkers();
+            maybeProbePump();
+        };
+
         const updateCalibration = (actualAccSec, _chaptersCompleted, measuredViCharsPerSec) => {
             renderedCompletedSec = Math.max(0, Number(actualAccSec) || 0);
             currentRenderingEstSec = 0;
@@ -5375,11 +5784,15 @@
                 stop(true);
                 return;
             }
-            maybePump();
+            maybeProbePump();
         };
 
-        const getNextChapter = async (upcomingIdx) => {
-            while (!isAborted() && !probeTerminalError && upcomingIdx >= slots.length && (cursorUrl || pumpPromise)) {
+        const getNextChapter = async (upcomingIdx, opts = {}) => {
+            const onWaitReason = typeof opts?.onWaitReason === 'function' ? opts.onWaitReason : null;
+            if (upcomingIdx >= slots.length && (cursorUrl || probePumpPromise)) {
+                if (onWaitReason) onWaitReason('probing');
+            }
+            while (!isAborted() && !probeTerminalError && upcomingIdx >= slots.length && (cursorUrl || probePumpPromise)) {
                 await new Promise((resolve) => {
                     const cleanup = () => {
                         structureWaiters.delete(onWake);
@@ -5391,7 +5804,7 @@
                     };
                     structureWaiters.add(onWake);
                     exportState.abortRejects.add(onWake);
-                    maybePump();
+                    maybeProbePump();
                 });
             }
 
@@ -5404,22 +5817,32 @@
             }
 
             const slot = slots[upcomingIdx];
+            if (onWaitReason) {
+                onWaitReason(slot.translationState === 'ready'
+                    ? 'already_ready'
+                    : (slot.translationState || 'translating'));
+            }
             let data = slot.translationState === 'ready' ? slot.data : null;
             if (!data) {
                 if (slot.translationState === 'error') throw slot.error;
+                if (slot.translationState === 'probed') {
+                    ensureTranslateWorkers();
+                }
                 data = await slot.promise;
             }
             consumedCount = Math.max(consumedCount, upcomingIdx + 1);
             currentRenderingEstSec = Math.max(0, Number(slot.estSec) || 0);
             slot.data = null;
-            maybePump();
+            maybeProbePump();
             return data;
         };
 
         return {
             start() {
-                maybePump();
+                maybeProbePump();
             },
+            setCh1Estimate,
+            setExternalActiveTranslations,
             updateCalibration,
             getNextChapter,
             stop
@@ -5494,6 +5917,7 @@
 
         return {
             pushStretchedFloat32,
+            pushTrimmedRaw,
             pushFloat32Pcm,
             pushBase64Pcm(b64Audio, sampleRate) {
                 if (!b64Audio) return;
@@ -5513,18 +5937,51 @@
         };
     }
 
+    function trimAndCompressExportFloat32(rawSamples, sampleRate) {
+        if (!rawSamples || rawSamples.length === 0) return rawSamples;
+        const sr = sampleRate || EXPORT_SAMPLE_RATE;
+        const trimmer = createAnchorTrimmer(sr);
+        const head = trimmer.push(rawSamples);
+        const tail = trimmer.flush();
+        let trimmed;
+        if (head && head.length > 0 && tail && tail.length > 0) {
+            trimmed = new Float32Array(head.length + tail.length);
+            trimmed.set(head, 0);
+            trimmed.set(tail, head.length);
+        } else {
+            trimmed = (head && head.length > 0) ? head : (tail || new Float32Array(0));
+        }
+        return compressLongSilencesFloat32(trimmed, sr);
+    }
+
     function decodeAndPostProcessExportPcm(base64Audio, sampleRate) {
+        if (!base64Audio) return { chunks: [], totalSamples: 0 };
+        const sr = sampleRate || EXPORT_SAMPLE_RATE;
+        const cleaned = trimAndCompressExportFloat32(decodePcm16Base64ToFloat32(base64Audio), sr);
         const collector = createExportPcmCollector();
-        collector.pushBase64Pcm(base64Audio, sampleRate);
+        if (cleaned && cleaned.length > 0) {
+            collector.pushTrimmedRaw(cleaned, sr);
+        }
         return collector.finish();
     }
 
-    async function decodeAndPostProcessExportOpus(base64Audio, sampleRate) {
+    async function decodeAndPostProcessExportOpus(base64Audio, sampleRate, onTiming = null) {
         if (!base64Audio) return { chunks: [], totalSamples: 0 };
+        const tOpus = getPerfNow();
         const decoded = await decodeOpusBase64ToFloat32(base64Audio, sampleRate || EXPORT_SAMPLE_RATE);
+        const opusDecodeMs = getPerfNow() - tOpus;
+        const tDsp = getPerfNow();
+        const cleaned = trimAndCompressExportFloat32(decoded.samples, decoded.sampleRate);
         const collector = createExportPcmCollector();
-        collector.pushFloat32Pcm(decoded.samples, decoded.sampleRate);
-        return collector.finish();
+        if (cleaned && cleaned.length > 0) {
+            collector.pushTrimmedRaw(cleaned, decoded.sampleRate);
+        }
+        const out = collector.finish();
+        const dspMs = getPerfNow() - tDsp;
+        if (typeof onTiming === 'function') {
+            try { onTiming({ opusDecodeMs, dspMs }); } catch {}
+        }
+        return out;
     }
 
     function waitExportReconnectDelay(ms, exportRunId, { allowDuringPartial = false } = {}) {
@@ -5558,8 +6015,23 @@
         });
     }
 
-    async function synthesizeBatchForExport(segTexts, exportRunId) {
+    async function synthesizeBatchForExport(segTexts, exportRunId, traceMeta = {}) {
         const waitReconnectDelay = (ms) => waitExportReconnectDelay(ms, exportRunId);
+        let opusDecodeMs = 0;
+        let dspMs = 0;
+        let disconnectRetries = 0;
+        const reportMetrics = () => {
+            if (typeof traceMeta?.onMetrics === 'function') {
+                try {
+                    traceMeta.onMetrics({
+                        opusDecodeMs: roundTraceMs(opusDecodeMs),
+                        dspMs: roundTraceMs(dspMs),
+                        wsolaDspMs: roundTraceMs(dspMs),
+                        disconnectRetries
+                    });
+                } catch {}
+            }
+        };
 
         const runBatchAttempt = (subsetTexts) => new Promise((resolve, reject) => {
             if (exportState.runId !== exportRunId || exportState.aborted || exportState.savePartialRequested) {
@@ -5632,7 +6104,11 @@
                         if (msg.codec === 'opus') {
                             const decodePromise = decodeAndPostProcessExportOpus(
                                 msg.audio,
-                                msg.sampleRate || EXPORT_SAMPLE_RATE
+                                msg.sampleRate || EXPORT_SAMPLE_RATE,
+                                (t) => {
+                                    opusDecodeMs += t.opusDecodeMs || 0;
+                                    dspMs += t.dspMs || 0;
+                                }
                             ).then((seg) => {
                                 if (!settled) items[idx] = seg;
                             }).catch((decodeErr) => {
@@ -5641,7 +6117,9 @@
                             });
                             pendingDecodes.push(decodePromise);
                         } else {
+                            const tPcm = getPerfNow();
                             items[idx] = decodeAndPostProcessExportPcm(msg.audio, msg.sampleRate || EXPORT_SAMPLE_RATE);
+                            dspMs += getPerfNow() - tPcm;
                         }
                     }
                 } else if (msg.type === 'done') {
@@ -5672,7 +6150,7 @@
             });
 
             try {
-                const maxChars = Math.min(512, Math.max(380, (exportState.maxChunkChars || 320) + 60));
+                const maxChars = 256;
                 const sampling = { ...getSamplingParams(state.stabilityProfile), max_chars: maxChars };
                 port.postMessage({
                     type: 'start',
@@ -5683,7 +6161,10 @@
                     sampleRate: EXPORT_SAMPLE_RATE,
                     audioFormat: exportState.useBatchOpus ? 'opus' : 'pcm',
                     sampling,
-                    batchSize: exportState.batchSize
+                    batchSize: exportState.batchSize,
+                    ...(exportState.exportSessionId ? { exportSessionId: exportState.exportSessionId } : {}),
+                    ...(traceMeta?.chapter != null ? { chapter: traceMeta.chapter } : {}),
+                    ...(traceMeta?.batchIndex != null ? { batchIndex: traceMeta.batchIndex } : {})
                 });
             } catch (err) {
                 finishErr(err);
@@ -5694,52 +6175,56 @@
         let lastStats = null;
         const maxDisconnectRetries = 2;
 
-        for (let attempt = 0; attempt <= maxDisconnectRetries; attempt += 1) {
-            const missingIndices = [];
-            for (let i = 0; i < segTexts.length; i++) {
-                if (!collectedItems[i]) missingIndices.push(i);
-            }
-            if (missingIndices.length === 0) {
-                return { items: collectedItems, stats: lastStats };
-            }
-
-            try {
-                const attemptRes = await runBatchAttempt(missingIndices.map((idx) => segTexts[idx]));
-                const received = Array.isArray(attemptRes?.items) ? attemptRes.items : [];
-                for (let k = 0; k < missingIndices.length; k++) {
-                    collectedItems[missingIndices[k]] = received[k] || { chunks: [], totalSamples: 0 };
+        try {
+            for (let attempt = 0; attempt <= maxDisconnectRetries; attempt += 1) {
+                const missingIndices = [];
+                for (let i = 0; i < segTexts.length; i++) {
+                    if (!collectedItems[i]) missingIndices.push(i);
                 }
-                lastStats = attemptRes?.stats || lastStats;
-                return { items: collectedItems, stats: lastStats };
-            } catch (err) {
-                if (Array.isArray(err?.partialItems)) {
-                    for (let k = 0; k < missingIndices.length; k++) {
-                        if (err.partialItems[k]) {
-                            collectedItems[missingIndices[k]] = err.partialItems[k];
-                        }
-                    }
-                }
-                const remainingCount = collectedItems.filter((item) => !item).length;
-                if (remainingCount === 0) {
+                if (missingIndices.length === 0) {
                     return { items: collectedItems, stats: lastStats };
                 }
-                const canRetry = Boolean(err?.portDisconnected)
-                    && attempt < maxDisconnectRetries
-                    && !exportState.aborted
-                    && !exportState.savePartialRequested
-                    && exportState.runId === exportRunId;
-                if (!canRetry) {
-                    throw err;
-                }
-                ttsLog('Batch port disconnected, reconnecting for remaining items', {
-                    attempt: attempt + 1,
-                    remaining: remainingCount
-                });
-                await waitReconnectDelay(800 * (attempt + 1));
-            }
-        }
 
-        return { items: collectedItems, stats: lastStats };
+                try {
+                    const attemptRes = await runBatchAttempt(missingIndices.map((idx) => segTexts[idx]));
+                    const received = Array.isArray(attemptRes?.items) ? attemptRes.items : [];
+                    for (let k = 0; k < missingIndices.length; k++) {
+                        collectedItems[missingIndices[k]] = received[k] || { chunks: [], totalSamples: 0 };
+                    }
+                    lastStats = attemptRes?.stats || lastStats;
+                    return { items: collectedItems, stats: lastStats };
+                } catch (err) {
+                    if (Array.isArray(err?.partialItems)) {
+                        for (let k = 0; k < missingIndices.length; k++) {
+                            if (err.partialItems[k]) {
+                                collectedItems[missingIndices[k]] = err.partialItems[k];
+                            }
+                        }
+                    }
+                    const remainingCount = collectedItems.filter((item) => !item).length;
+                    if (remainingCount === 0) {
+                        return { items: collectedItems, stats: lastStats };
+                    }
+                    const canRetry = Boolean(err?.portDisconnected)
+                        && attempt < maxDisconnectRetries
+                        && !exportState.aborted
+                        && !exportState.savePartialRequested
+                        && exportState.runId === exportRunId;
+                    if (!canRetry) {
+                        throw err;
+                    }
+                    disconnectRetries += 1;
+                    ttsLog('Batch port disconnected, reconnecting for remaining items', {
+                        attempt: attempt + 1,
+                        remaining: remainingCount
+                    });
+                    await waitReconnectDelay(800 * (attempt + 1));
+                }
+            }
+            return { items: collectedItems, stats: lastStats };
+        } finally {
+            reportMetrics();
+        }
     }
 
     async function callColabDriveExport(op, payload, exportRunId, opts = {}) {
@@ -5855,6 +6340,7 @@
                     serverUrl: exportState.effectiveServerUrl,
                     apiKey: state.apiKey,
                     payload: payload || {},
+                    ...(exportState.exportSessionId ? { exportSessionId: exportState.exportSessionId } : {}),
                     ...(sampling ? { sampling } : {})
                 });
             } catch (err) {
@@ -5879,12 +6365,24 @@
         }
     }
 
-    function synthesizeSegmentForExport(segText, exportRunId) {
+    function synthesizeSegmentForExport(segText, exportRunId, traceMeta = {}) {
         return new Promise((resolve, reject) => {
             if (exportState.runId !== exportRunId || exportState.aborted || exportState.savePartialRequested) {
                 reject(new Error(exportState.savePartialRequested ? 'EXPORT_SAVE_PARTIAL' : 'EXPORT_ABORTED'));
                 return;
             }
+
+            let dspMs = 0;
+            const reportMetrics = () => {
+                if (typeof traceMeta?.onMetrics === 'function') {
+                    try {
+                        traceMeta.onMetrics({
+                            dspMs: roundTraceMs(dspMs),
+                            wsolaDspMs: roundTraceMs(dspMs)
+                        });
+                    } catch {}
+                }
+            };
 
             const collector = createExportPcmCollector();
             const pushStretchedFloat32 = collector.pushStretchedFloat32;
@@ -5911,15 +6409,20 @@
                     if (settled) return;
                     settled = true;
                     cleanup();
+                    reportMetrics();
                     try { ws?.close(); } catch {}
                     reject(err instanceof Error ? err : new Error(String(err)));
                 };
                 const finishOk = () => {
                     if (settled) return;
                     settled = true;
+                    const tFin = getPerfNow();
+                    const res = collector.finish();
+                    dspMs += getPerfNow() - tFin;
                     cleanup();
+                    reportMetrics();
                     try { ws?.close(); } catch {}
-                    resolve(collector.finish());
+                    resolve(res);
                 };
                 const abortHandler = (err) => finishErr(err);
                 exportState.abortRejects.add(abortHandler);
@@ -5960,18 +6463,22 @@
                     if (ev.data instanceof ArrayBuffer) {
                         const evenLen = ev.data.byteLength - (ev.data.byteLength % 2);
                         if (evenLen <= 0) return;
+                        const tDsp = getPerfNow();
                         const view = new Int16Array(ev.data, 0, evenLen / 2);
                         const f32 = new Float32Array(view.length);
                         for (let i = 0; i < view.length; i++) f32[i] = view[i] / 32768;
                         pushStretchedFloat32(f32, DEFAULT_SAMPLE_RATE);
+                        dspMs += getPerfNow() - tDsp;
                         return;
                     }
                     try {
                         const msg = JSON.parse(String(ev.data || '{}'));
                         if (msg.error) throw new Error(msg.error);
                         if (msg.audio) {
+                            const tDsp = getPerfNow();
                             const f32 = decodePcm16Base64ToFloat32(msg.audio);
                             pushStretchedFloat32(f32, msg.sampleRate || DEFAULT_SAMPLE_RATE);
+                            dspMs += getPerfNow() - tDsp;
                         }
                         if (msg.done || msg.type === 'done') {
                             finishOk();
@@ -6011,14 +6518,18 @@
                 if (settled) return;
                 settled = true;
                 cleanup();
+                reportMetrics();
                 reject(err instanceof Error ? err : new Error(String(err)));
             };
 
             const finishOk = () => {
                 if (settled) return;
                 settled = true;
+                const tFin = getPerfNow();
                 const res = collector.finish();
+                dspMs += getPerfNow() - tFin;
                 cleanup();
+                reportMetrics();
                 resolve(res);
             };
 
@@ -6041,7 +6552,9 @@
                 }
                 resetTimer();
                 if (msg.type === 'chunk') {
+                    const tDsp = getPerfNow();
                     collector.pushBase64Pcm(msg.audio, msg.sampleRate || EXPORT_SAMPLE_RATE);
+                    dspMs += getPerfNow() - tDsp;
                 } else if (msg.type === 'done') {
                     finishOk();
                 } else if (msg.type === 'error') {
@@ -6070,7 +6583,10 @@
                     serverUrl: targetServerUrl,
                     apiKey: state.apiKey,
                     sampleRate: EXPORT_SAMPLE_RATE,
-                    sampling
+                    sampling,
+                    ...(exportState.exportSessionId ? { exportSessionId: exportState.exportSessionId } : {}),
+                    ...(traceMeta?.chapter != null ? { chapter: traceMeta.chapter } : {}),
+                    ...(traceMeta?.segIndex != null ? { segIndex: traceMeta.segIndex } : {})
                 });
             } catch (err) {
                 finishErr(err);
@@ -6092,6 +6608,25 @@
         exportState.runId += 1;
         const myRunId = exportState.runId;
         const exportLeaseId = `exp-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const exportStartPerf = getPerfNow();
+        const profiler = getExportProfiler();
+        activeExportTrace = profiler
+            ? profiler.createSessionRecorder(exportLeaseId, 'player', {
+                pageUrl: profiler.sanitizeUrl((global.location && global.location.href) || '')
+            })
+            : null;
+        if (activeExportTrace && isExtensionAlive() && typeof chrome?.runtime?.sendMessage === 'function') {
+            try {
+                chrome.runtime.sendMessage({
+                    action: 'export_trace_start',
+                    exportSessionId: exportLeaseId,
+                    meta: {
+                        pageUrl: profiler.sanitizeUrl((global.location && global.location.href) || '')
+                    }
+                }, () => { void chrome?.runtime?.lastError; });
+            } catch {}
+        }
+
         exportState.active = true;
         exportState.leaseId = exportLeaseId;
         exportState.exportSessionId = exportLeaseId;
@@ -6123,18 +6658,31 @@
         exportState.activeSockets.clear();
         exportState.activePreloadPorts.clear();
         exportState.abortRejects.clear();
+        let pipeline = null;
         let driveExportActive = false;
         let driveExportFinalized = false;
         let driveTotalSec = 0;
+        let earlyStopReason = '';
+        let exportOutcome = 'ok';
+        let exportError = '';
+        let finalAudioSec = 0;
 
         try {
-            await loadAndApplyRuntimeConfig(options);
+            const cfgSpan = playerStartSpan('player_load_config', 'Load runtime config');
+            try {
+                await loadAndApplyRuntimeConfig(options);
+                if (cfgSpan) cfgSpan.end();
+            } catch (cfgErr) {
+                if (cfgSpan) cfgSpan.fail(cfgErr);
+                throw cfgErr;
+            }
             if (exportState.runId !== myRunId || exportState.aborted) {
                 throw new Error('EXPORT_ABORTED');
             }
 
             exportState.targetMinutes = Math.max(1, Math.min(240, Number(options.downloadMinutes || state.downloadMinutes) || DEFAULT_DOWNLOAD_MINUTES));
             state.downloadMinutes = exportState.targetMinutes;
+            const targetSeconds = exportState.targetMinutes * 60;
 
             const requestedSource = options.downloadSource || state.downloadSource || 'current';
             const resolvedColabUrl = (options.colabServerUrl !== undefined ? options.colabServerUrl : state.colabServerUrl || '').trim().replace(/\/+$/, '');
@@ -6148,6 +6696,8 @@
             if (requestedSource === 'colab_gpu') {
                 if (!resolvedColabUrl || !/^https?:\/\//i.test(resolvedColabUrl)) {
                     exportState.active = false;
+                    exportOutcome = 'error';
+                    exportError = 'colab_url_missing';
                     const colabErrMsg = tTts('tts_colab_err_url_missing', 'Hãy dán link Google Colab Tunnel (https://....trycloudflare.com) trước khi tải.');
                     updatePlayerUI(colabErrMsg, true);
                     notifyTtsToast(colabErrMsg, 'warning');
@@ -6181,6 +6731,8 @@
                 exportState.maxChunkChars = EXPORT_MAX_CHUNK_CHARS;
                 if (state.engine === 'webspeech') {
                     exportState.active = false;
+                    exportOutcome = 'error';
+                    exportError = 'webspeech_unsupported';
                     const msg = tTts('tts_dl_webspeech_unsupported', 'Web Speech API không hỗ trợ xuất file WAV. Hãy chọn WebSocket TTS hoặc VieNeu.');
                     updatePlayerUI(msg, true);
                     notifyTtsToast(msg, 'warning');
@@ -6190,25 +6742,90 @@
 
             updatePlayerUI(tTts('tts_dl_starting', `Đang chuẩn bị tạo audio (${exportState.targetMinutes} phút)...`).replace('{minutes}', String(exportState.targetMinutes)));
 
-            const ensureTransRes = await ensureCurrentChapterTranslatedForExport(myRunId, options);
+            const maybeStartEarlyPipelineDuringCh1 = () => {
+                if (pipeline || MAX_EXPORT_CHAPTERS <= 1) return;
+                const paceProfile = getExportFetchPaceProfile(state.exportFetchPace, false, options.exportPaceOverride || null);
+                const allowedConc = Math.min(state.exportTranslateConcurrency, Math.max(1, paceProfile.maxTranslateConcurrency || 1));
+                if (allowedConc < 2) return;
+                const docNow = (typeof document !== 'undefined') ? document : (global?.document || null);
+                const earlyNextUrl = (typeof global.STV_findNextChapterUrl === 'function' && docNow)
+                    ? global.STV_findNextChapterUrl(docNow, (global.location && global.location.href) || '')
+                    : null;
+                if (!earlyNextUrl) return;
+                const fallbackCh1EstSec = 300 / Math.max(0.5, Number(state.speed) || 1.0);
+                if (fallbackCh1EstSec >= targetSeconds * EXPORT_PROBE_BUFFER_RATIO) return;
+                pipeline = createExportChapterPipeline({
+                    initialNextUrl: earlyNextUrl,
+                    ch1EstSec: fallbackCh1EstSec,
+                    targetSeconds,
+                    preloadMode: 'translate',
+                    speed: state.speed,
+                    exportRunId: myRunId,
+                    exportSessionId: exportLeaseId,
+                    initialConcurrency: state.exportTranslateConcurrency,
+                    exportFetchPace: state.exportFetchPace,
+                    exportPaceOverride: options.exportPaceOverride || null,
+                    initialExternalActiveTranslations: 1,
+                    onRequestCaptchaVerification: (targetUrl, chapNum) => waitForCaptchaVerification(
+                        targetUrl,
+                        chapNum,
+                        myRunId,
+                        exportLeaseId
+                    )
+                });
+                pipeline.start();
+            };
+
+            const ch1HadTrans = Boolean(global.STV_translationState && global.STV_translationState.active);
+            const ch1AlreadyTranslated = hasTranslatedStvLines();
+            const ch1Span = playerStartSpan('player_ch1_translate', 'Ensure Ch1 translated', {
+                chapter: 1,
+                hadActiveTranslation: ch1HadTrans,
+                alreadyTranslated: ch1AlreadyTranslated
+            });
+            let ensureTransRes;
+            try {
+                ensureTransRes = await ensureCurrentChapterTranslatedForExport(myRunId, {
+                    ...options,
+                    onTranslationStarted: maybeStartEarlyPipelineDuringCh1
+                });
+                if (ch1Span) {
+                    ch1Span.end({
+                        ok: Boolean(ensureTransRes?.ok),
+                        autoTranslated: !ch1AlreadyTranslated && !ch1HadTrans && Boolean(ensureTransRes?.ok)
+                    });
+                }
+            } catch (ch1Err) {
+                if (ch1Span) ch1Span.fail(ch1Err);
+                throw ch1Err;
+            }
             if (!ensureTransRes.ok) {
                 exportState.active = false;
+                exportOutcome = 'error';
+                exportError = ensureTransRes.error || 'ensure_translation_failed';
                 const pickMsg = tTts('tts_dl_pick_region', 'Chưa xác định vùng truyện. Hãy chọn vùng nội dung trên trang rồi bấm tải lại.');
                 updatePlayerUI(pickMsg, true);
                 notifyTtsToast(pickMsg, 'warning');
                 return ensureTransRes;
             }
 
+            const collectSpan = playerStartSpan('player_collect_segments', 'Collect & pack Ch1 segments', { chapter: 1 });
             const collected = await collectReadableSegments();
             if (collected.segments.length === 0) {
+                if (collectSpan) collectSpan.fail('no_segments');
                 exportState.active = false;
+                exportOutcome = 'error';
+                exportError = 'no_segments';
                 const errMsg = tTts('tts_no_content', 'Không tìm thấy nội dung truyện. Hãy Dịch hoặc Chọn vùng trước.');
                 updatePlayerUI(errMsg, true);
                 return { ok: false, error: 'no_segments' };
             }
 
             if (!collected.usedStvLines && containsForeignCjkText(collected.segments)) {
+                if (collectSpan) collectSpan.fail('untranslated_foreign_text');
                 exportState.active = false;
+                exportOutcome = 'error';
+                exportError = 'untranslated_foreign_text';
                 const errMsg = tTts(
                     'tts_dl_untranslated_foreign',
                     'Chương đang là văn bản tiếng nước ngoài chưa được dịch. Hãy cấu hình API Key dịch rồi thử lại.'
@@ -6231,7 +6848,24 @@
                 : null;
             state.nextChapterUrl = nextUrl;
 
-            const effectiveConcurrency = await ensureMultiStreamVieNeuReady(exportLeaseId);
+            const setupSpan = playerStartSpan('player_tts_setup', 'Check health & scale TTS workers');
+            let effectiveConcurrency;
+            try {
+                effectiveConcurrency = await ensureMultiStreamVieNeuReady(exportLeaseId);
+                if (setupSpan) {
+                    setupSpan.end({
+                        effectiveConcurrency,
+                        useColabGpu: exportState.useColabGpu,
+                        useColabDriveExport: exportState.useColabDriveExport,
+                        useBatchApi: exportState.useBatchApi,
+                        useBatchOpus: exportState.useBatchOpus,
+                        batchSize: exportState.batchSize
+                    });
+                }
+            } catch (setupErr) {
+                if (setupSpan) setupSpan.fail(setupErr);
+                throw setupErr;
+            }
             if (exportState.runId !== myRunId || exportState.aborted) {
                 throw new Error('EXPORT_ABORTED');
             }
@@ -6241,19 +6875,26 @@
             if (chapterSegments.length === 0) {
                 chapterSegments = collected.segments;
             }
+            if (collectSpan) {
+                collectSpan.end({
+                    rawSegments: collected.segments.length,
+                    packedSegments: chapterSegments.length,
+                    usedStvLines: Boolean(collected.usedStvLines)
+                });
+            }
 
             const pcmInt16Chunks = [];
             let totalSamples24k = 0;
             const interSegSilence = new Int16Array(Math.round(EXPORT_SAMPLE_RATE * 0.03));
             const interChapSilence = new Int16Array(Math.round(EXPORT_SAMPLE_RATE * 0.8));
-            const targetSeconds = exportState.targetMinutes * 60;
             const preloadMode = state.wasTranslated ? 'translate' : 'tts_only';
             const ch1EstSec = estimateSegmentsDurationSec(chapterSegments, state.speed);
             let currentChapterNextUrl = nextUrl || null;
+            let currentChapterUrl = (global.location && global.location.href) || '';
             let lastCompletedNextUrl = currentChapterNextUrl;
-            let earlyStopReason = '';
 
             if (exportState.useColabGpu && exportState.useColabDriveExport) {
+                const driveStartSpan = playerStartSpan('player_drive_start', 'Colab Drive export start');
                 try {
                     await callColabDriveExport('start', {
                         session_id: exportLeaseId,
@@ -6261,7 +6902,9 @@
                         speed: state.speed || 1.0
                     }, myRunId);
                     driveExportActive = true;
+                    if (driveStartSpan) driveStartSpan.end();
                 } catch (driveStartErr) {
+                    if (driveStartSpan) driveStartSpan.fail(driveStartErr, { unsupported: Boolean(driveStartErr?.unsupported) });
                     if (driveStartErr?.unsupported) {
                         ttsLog('Colab /v1/export/start unsupported, falling back to /v1/audio/batch');
                         exportState.useColabDriveExport = false;
@@ -6271,8 +6914,11 @@
                 }
             }
 
-            const pipeline = (currentChapterNextUrl && MAX_EXPORT_CHAPTERS > 1)
-                ? createExportChapterPipeline({
+            if (pipeline) {
+                pipeline.setCh1Estimate(ch1EstSec);
+                pipeline.setExternalActiveTranslations(0);
+            } else if (currentChapterNextUrl && MAX_EXPORT_CHAPTERS > 1) {
+                pipeline = createExportChapterPipeline({
                     initialNextUrl: currentChapterNextUrl,
                     ch1EstSec,
                     targetSeconds,
@@ -6283,340 +6929,472 @@
                     initialConcurrency: state.exportTranslateConcurrency,
                     exportFetchPace: state.exportFetchPace,
                     exportPaceOverride: options.exportPaceOverride || null,
+                    initialExternalActiveTranslations: 0,
                     onRequestCaptchaVerification: (targetUrl, chapNum) => waitForCaptchaVerification(
                         targetUrl,
                         chapNum,
                         myRunId,
                         exportLeaseId
                     )
-                })
-                : null;
-            if (pipeline && ch1EstSec < targetSeconds * EXPORT_PROBE_BUFFER_RATIO) {
-                pipeline.start();
+                });
+                if (ch1EstSec < targetSeconds * EXPORT_PROBE_BUFFER_RATIO) {
+                    pipeline.start();
+                }
             }
 
             try {
                 while (chapterSegments && chapterSegments.length > 0 && exportState.chaptersCompleted < MAX_EXPORT_CHAPTERS) {
                     if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) break;
 
-                    if (state.iconMode === 'auto') {
-                        await scheduleAiIconResolution(chapterSegments, myRunId, { isExport: true, timeoutMs: 8000 });
-                        if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) break;
-                    }
+                    const chapIdx = exportState.chaptersCompleted + 1;
+                    const chapRawChars = chapterSegments.reduce((acc, seg) => acc + (seg?.text?.length || 0), 0);
+                    const chapSpan = playerStartSpan('player_chapter_total', `Chapter ${chapIdx}`, {
+                        chapter: chapIdx,
+                        segCount: chapterSegments.length,
+                        rawChars: chapRawChars,
+                        url: currentChapterUrl
+                    });
+                    let ttsChapSpan = null;
+                    let chapActualSec = 0;
 
-                    const N = chapterSegments.length;
-                    const chapStartSamples24k = totalSamples24k;
-                    exportState.currentChapter = exportState.chaptersCompleted + 1;
-                    exportState.segTotal = N;
-                    exportState.segIndex = 0;
-                    exportState.fetchingNext = false;
-
-                    const results = new Array(N);
-                    let nextCommitIdx = 0;
-                    let completedCount = 0;
-
-                    const commitReadySegments = () => {
-                        while (nextCommitIdx < N && results[nextCommitIdx]) {
-                            const segRes = results[nextCommitIdx];
-                            results[nextCommitIdx] = null;
-                            for (let k = 0; k < segRes.chunks.length; k++) {
-                                pcmInt16Chunks.push(segRes.chunks[k]);
-                            }
-                            totalSamples24k += segRes.totalSamples;
-                            if (nextCommitIdx < N - 1) {
-                                pcmInt16Chunks.push(interSegSilence);
-                                totalSamples24k += interSegSilence.length;
-                            }
-                            nextCommitIdx += 1;
-                            exportState.accumulatedSec = totalSamples24k / EXPORT_SAMPLE_RATE;
-                        }
-                    };
-
-                    let batchFallbackStartIdx = 0;
-                    let batchHandledAll = false;
-                    let chapDriveSec = 0;
-                    if (driveExportActive) {
-                        const bs = Math.max(1, Math.min(32, Number(exportState.batchSize) || 16));
-                        const batches = [];
-                        for (let start = 0; start < N; start += bs) {
-                            batches.push({
-                                start,
-                                texts: chapterSegments.slice(start, start + bs).map((seg) => seg.text)
+                    try {
+                        if (state.iconMode === 'auto') {
+                            const iconSpan = playerStartSpan('player_icon_resolve', `AI Icon Resolve Ch${chapIdx}`, {
+                                chapter: chapIdx,
+                                segCount: chapterSegments.length
                             });
-                        }
-                        const chapIdx = exportState.chaptersCompleted + 1;
-                        const maxChars = Math.min(512, Math.max(380, (exportState.maxChunkChars || 320) + 60));
-                        const sampling = { ...getSamplingParams(state.stabilityProfile), max_chars: maxChars };
-                        let nextBatchIdx = 0;
-                        let batchFatalErr = null;
-
-                        const runDriveBatchWorker = async () => {
-                            while (true) {
-                                if (
-                                    exportState.aborted ||
-                                    exportState.savePartialRequested ||
-                                    exportState.runId !== myRunId ||
-                                    batchFatalErr
-                                ) {
-                                    return;
-                                }
-                                const bIdx = nextBatchIdx++;
-                                if (bIdx >= batches.length) return;
-                                const batch = batches[bIdx];
-
-                                exportState.segIndex = Math.min(N, Math.max(exportState.segIndex, batch.start + batch.texts.length));
-                                updatePlayerUI();
-
-                                try {
-                                    const batchRes = await callColabDriveExport('batch', {
-                                        session_id: exportLeaseId,
-                                        chapter_index: chapIdx,
-                                        batch_index: bIdx,
-                                        inputs: batch.texts.map((txt) => formatTtsInputText(txt)),
-                                        voice: exportState.effectiveVoice || undefined,
-                                        sample_rate: EXPORT_SAMPLE_RATE,
-                                        speed: state.speed || 1.0,
-                                        trim_anchor: true,
-                                        batch_size: bs
-                                    }, myRunId, { sampling });
-                                    if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
-                                        return;
-                                    }
-                                    const batchSec = Number(batchRes?.audio_sec || 0) || 0;
-                                    chapDriveSec += batchSec;
-                                    const reportedTotal = Number(batchRes?.total_audio_sec || 0) || 0;
-                                    if (reportedTotal > 0) {
-                                        driveTotalSec = Math.max(driveTotalSec, reportedTotal);
-                                    } else {
-                                        driveTotalSec += batchSec;
-                                    }
-                                    exportState.accumulatedSec = driveTotalSec;
-                                    completedCount += batch.texts.length;
-                                    exportState.segIndex = Math.min(N, completedCount);
-                                    updatePlayerUI();
-                                } catch (batchErr) {
-                                    if (!batchFatalErr) batchFatalErr = batchErr;
-                                    if (batchErr?.message !== 'EXPORT_SAVE_PARTIAL' && batchErr?.message !== 'EXPORT_ABORTED') {
-                                        abortActiveExportNetwork();
-                                    }
-                                    return;
-                                }
-                            }
-                        };
-
-                        const batchWorkers = Math.min(2, batches.length);
-                        await Promise.all(Array.from({ length: batchWorkers }, () => runDriveBatchWorker()));
-
-                        if (batchFatalErr) {
-                            throw batchFatalErr;
-                        }
-                        batchHandledAll = true;
-                    } else if (exportState.useColabGpu && exportState.useBatchApi) {
-                        const bs = Math.max(1, Math.min(32, Number(exportState.batchSize) || 16));
-                        const batches = [];
-                        for (let start = 0; start < N; start += bs) {
-                            batches.push({
-                                start,
-                                texts: chapterSegments.slice(start, start + bs).map((seg) => seg.text)
-                            });
-                        }
-                        let nextBatchIdx = 0;
-                        let batchFatalErr = null;
-                        let unsupportedErr = false;
-
-                        const runBatchWorker = async () => {
-                            while (true) {
-                                if (
-                                    exportState.aborted ||
-                                    exportState.savePartialRequested ||
-                                    exportState.runId !== myRunId ||
-                                    batchFatalErr ||
-                                    unsupportedErr
-                                ) {
-                                    return;
-                                }
-                                const bIdx = nextBatchIdx++;
-                                if (bIdx >= batches.length) return;
-                                const batch = batches[bIdx];
-
-                                exportState.segIndex = Math.min(N, Math.max(exportState.segIndex, batch.start + batch.texts.length));
-                                updatePlayerUI();
-
-                                try {
-                                    const batchRes = await synthesizeBatchForExport(batch.texts, myRunId);
-                                    if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
-                                        return;
-                                    }
-                                    const items = Array.isArray(batchRes?.items) ? batchRes.items : [];
-                                    for (let k = 0; k < batch.texts.length; k++) {
-                                        results[batch.start + k] = items[k] || { chunks: [], totalSamples: 0 };
-                                    }
-                                    completedCount += batch.texts.length;
-                                    commitReadySegments();
-                                    exportState.segIndex = Math.min(N, completedCount);
-                                    updatePlayerUI();
-                                } catch (batchErr) {
-                                    if (batchErr?.unsupported) {
-                                        unsupportedErr = true;
-                                        exportState.useBatchApi = false;
-                                        return;
-                                    }
-                                    if (!batchFatalErr) batchFatalErr = batchErr;
-                                    if (batchErr?.message !== 'EXPORT_SAVE_PARTIAL' && batchErr?.message !== 'EXPORT_ABORTED') {
-                                        abortActiveExportNetwork();
-                                    }
-                                    return;
-                                }
-                            }
-                        };
-
-                        const batchWorkers = Math.min(2, batches.length);
-                        await Promise.all(Array.from({ length: batchWorkers }, () => runBatchWorker()));
-
-                        if (unsupportedErr) {
-                            ttsLog('Colab /v1/audio/batch unsupported, falling back to /v1/audio/speech');
-                            exportState.useBatchApi = false;
-                            batchFallbackStartIdx = nextCommitIdx;
-                            batchHandledAll = false;
-                        } else if (batchFatalErr) {
-                            throw batchFatalErr;
-                        } else {
-                            batchHandledAll = true;
-                        }
-                    }
-
-                    if (!batchHandledAll && !exportState.aborted && !exportState.savePartialRequested && exportState.runId === myRunId) {
-                        let nextAssignIdx = batchFallbackStartIdx;
-                        let firstWorkerErr = null;
-                        const remainingCount = Math.max(0, N - batchFallbackStartIdx);
-                        const workerCount = Math.min(effectiveConcurrency, remainingCount);
-                        const runWorker = async () => {
-                            while (true) {
-                                if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId || firstWorkerErr) {
-                                    return;
-                                }
-                                const idx = nextAssignIdx++;
-                                if (idx >= N) return;
-                                if (results[idx]) continue;
-
-                                exportState.segIndex = Math.min(N, Math.max(exportState.segIndex, idx + 1));
-                                updatePlayerUI();
-
-                                try {
-                                    const segRes = await synthesizeSegmentForExport(chapterSegments[idx].text, myRunId);
-                                    if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
-                                        return;
-                                    }
-                                    results[idx] = segRes;
-                                    completedCount += 1;
-                                    commitReadySegments();
-                                    exportState.segIndex = Math.min(N, completedCount);
-                                    updatePlayerUI();
-                                } catch (err) {
-                                    if (!firstWorkerErr) firstWorkerErr = err;
-                                    if (err?.message !== 'EXPORT_SAVE_PARTIAL' && err?.message !== 'EXPORT_ABORTED') {
-                                        abortActiveExportNetwork();
-                                    }
-                                    return;
-                                }
-                            }
-                        };
-
-                        await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
-                        commitReadySegments();
-
-                        if (firstWorkerErr) {
-                            throw firstWorkerErr;
-                        }
-                    }
-                    if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
-                        break;
-                    }
-
-                    exportState.chaptersCompleted += 1;
-                    exportState.accumulatedSec = driveExportActive ? driveTotalSec : (totalSamples24k / EXPORT_SAMPLE_RATE);
-                    lastCompletedNextUrl = currentChapterNextUrl;
-
-                    const chapActualSec = driveExportActive
-                        ? chapDriveSec
-                        : ((totalSamples24k - chapStartSamples24k) / EXPORT_SAMPLE_RATE);
-                    const measuredRate = calibrateExportSpeakingRate(chapActualSec, chapterSegments);
-                    chapterSegments = null;
-                    if (pipeline) {
-                        pipeline.updateCalibration(exportState.accumulatedSec, exportState.chaptersCompleted, measuredRate);
-                    }
-
-                    if (exportState.accumulatedSec >= targetSeconds || exportState.chaptersCompleted >= MAX_EXPORT_CHAPTERS) {
-                        break;
-                    }
-                    if (!currentChapterNextUrl) {
-                        earlyStopReason = 'Không tìm thấy link "Chương sau" cho chương kế tiếp.';
-                        break;
-                    }
-
-                    const upcomingIdx = exportState.chaptersCompleted - 1;
-                    exportState.fetchingNext = true;
-                    exportState.currentChapter = exportState.chaptersCompleted + 1;
-                    updatePlayerUI();
-
-                    let nextData = null;
-                    let loopFetchFailed = false;
-                    while (!exportState.aborted && !exportState.savePartialRequested && exportState.runId === myRunId) {
-                        try {
-                            nextData = pipeline
-                                ? await pipeline.getNextChapter(upcomingIdx)
-                                : await fetchAndTranslateChapterForExport(currentChapterNextUrl, preloadMode, myRunId, {
-                                    preserveOtherPreloads: true,
-                                    exportSessionId: exportLeaseId
+                            try {
+                                await scheduleAiIconResolution(chapterSegments, myRunId, {
+                                    isExport: true,
+                                    timeoutMs: 8000,
+                                    chapter: chapIdx
                                 });
-                            break;
-                        } catch (fetchErr) {
-                            if (exportState.aborted || exportState.savePartialRequested || fetchErr?.message === 'EXPORT_ABORTED' || fetchErr?.message === 'EXPORT_SAVE_PARTIAL') {
-                                throw fetchErr;
+                                if (iconSpan) iconSpan.end();
+                            } catch (iconErr) {
+                                if (iconSpan) iconSpan.fail(iconErr);
+                                throw iconErr;
                             }
-                            if (fetchErr?.captchaRequired) {
-                                exportState.captchaEncountered = true;
-                                await waitForCaptchaVerification(
-                                    fetchErr.targetUrl || currentChapterNextUrl,
-                                    exportState.chaptersCompleted + 2,
-                                    myRunId,
-                                    exportLeaseId
-                                );
-                                continue;
+                            if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) break;
+                        }
+
+                        const N = chapterSegments.length;
+                        const chapStartSamples24k = totalSamples24k;
+                        exportState.currentChapter = chapIdx;
+                        exportState.segTotal = N;
+                        exportState.segIndex = 0;
+                        exportState.fetchingNext = false;
+
+                        const results = new Array(N);
+                        let nextCommitIdx = 0;
+                        let completedCount = 0;
+
+                        const commitReadySegments = () => {
+                            while (nextCommitIdx < N && results[nextCommitIdx]) {
+                                const segRes = results[nextCommitIdx];
+                                results[nextCommitIdx] = null;
+                                for (let k = 0; k < segRes.chunks.length; k++) {
+                                    pcmInt16Chunks.push(segRes.chunks[k]);
+                                }
+                                totalSamples24k += segRes.totalSamples;
+                                if (nextCommitIdx < N - 1) {
+                                    pcmInt16Chunks.push(interSegSilence);
+                                    totalSamples24k += interSegSilence.length;
+                                }
+                                nextCommitIdx += 1;
+                                exportState.accumulatedSec = totalSamples24k / EXPORT_SAMPLE_RATE;
                             }
-                            earlyStopReason = fetchErr?.message || String(fetchErr || 'Lỗi tải/dịch chương kế tiếp');
-                            console.warn(`[STV TTS Export] Dừng nối chương tại chương ${exportState.chaptersCompleted}:`, earlyStopReason);
-                            loopFetchFailed = true;
+                        };
+
+                        ttsChapSpan = playerStartSpan('player_tts_chapter', `TTS Chapter ${chapIdx}`, {
+                            chapter: chapIdx,
+                            segCount: N,
+                            rawChars: chapRawChars
+                        });
+
+                        let batchFallbackStartIdx = 0;
+                        let batchHandledAll = false;
+                        let chapDriveSec = 0;
+                        if (driveExportActive) {
+                            const bs = Math.max(1, Math.min(32, Number(exportState.batchSize) || 16));
+                            const batches = splitSegmentsIntoBalancedBatches(chapterSegments, bs);
+                            const maxChars = 256;
+                            const sampling = { ...getSamplingParams(state.stabilityProfile), max_chars: maxChars };
+                            let nextBatchIdx = 0;
+                            let batchFatalErr = null;
+
+                            const runDriveBatchWorker = async () => {
+                                while (true) {
+                                    if (
+                                        exportState.aborted ||
+                                        exportState.savePartialRequested ||
+                                        exportState.runId !== myRunId ||
+                                        batchFatalErr
+                                    ) {
+                                        return;
+                                    }
+                                    const bIdx = nextBatchIdx++;
+                                    if (bIdx >= batches.length) return;
+                                    const batch = batches[bIdx];
+
+                                    exportState.segIndex = Math.min(N, Math.max(exportState.segIndex, batch.start + batch.texts.length));
+                                    updatePlayerUI();
+
+                                    const dbSpan = playerStartSpan('player_drive_batch', `Drive Batch Ch${chapIdx}#${bIdx}`, {
+                                        chapter: chapIdx,
+                                        batchIndex: bIdx,
+                                        items: batch.texts.length,
+                                        totalChars: batch.texts.reduce((a, s) => a + (s?.length || 0), 0)
+                                    });
+                                    try {
+                                        const batchRes = await callColabDriveExport('batch', {
+                                            session_id: exportLeaseId,
+                                            chapter_index: chapIdx,
+                                            batch_index: bIdx,
+                                            inputs: batch.texts.map((txt) => formatTtsInputText(txt)),
+                                            voice: exportState.effectiveVoice || undefined,
+                                            sample_rate: EXPORT_SAMPLE_RATE,
+                                            speed: state.speed || 1.0,
+                                            trim_anchor: true,
+                                            batch_size: bs
+                                        }, myRunId, { sampling });
+                                        if (dbSpan) {
+                                            dbSpan.end({
+                                                audioSec: Number(batchRes?.audio_sec || 0) || 0,
+                                                serverWallSec: Number(batchRes?.wall_sec || 0) || 0,
+                                                serverSpeedup: Number(batchRes?.speedup || 0) || 0
+                                            });
+                                        }
+                                        if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
+                                            return;
+                                        }
+                                        const batchSec = Number(batchRes?.audio_sec || 0) || 0;
+                                        chapDriveSec += batchSec;
+                                        const reportedTotal = Number(batchRes?.total_audio_sec || 0) || 0;
+                                        if (reportedTotal > 0) {
+                                            driveTotalSec = Math.max(driveTotalSec, reportedTotal);
+                                        } else {
+                                            driveTotalSec += batchSec;
+                                        }
+                                        exportState.accumulatedSec = driveTotalSec;
+                                        completedCount += batch.texts.length;
+                                        exportState.segIndex = Math.min(N, completedCount);
+                                        updatePlayerUI();
+                                    } catch (batchErr) {
+                                        if (dbSpan) dbSpan.fail(batchErr);
+                                        if (!batchFatalErr) batchFatalErr = batchErr;
+                                        if (batchErr?.message !== 'EXPORT_SAVE_PARTIAL' && batchErr?.message !== 'EXPORT_ABORTED') {
+                                            abortActiveExportNetwork();
+                                        }
+                                        return;
+                                    }
+                                }
+                            };
+
+                            const batchWorkers = Math.min(2, batches.length);
+                            await Promise.all(Array.from({ length: batchWorkers }, () => runDriveBatchWorker()));
+
+                            if (batchFatalErr) {
+                                throw batchFatalErr;
+                            }
+                            batchHandledAll = true;
+                        } else if (exportState.useColabGpu && exportState.useBatchApi) {
+                            const bs = Math.max(1, Math.min(32, Number(exportState.batchSize) || 16));
+                            const batches = splitSegmentsIntoBalancedBatches(chapterSegments, bs);
+                            let nextBatchIdx = 0;
+                            let batchFatalErr = null;
+                            let unsupportedErr = false;
+
+                            const runBatchWorker = async () => {
+                                while (true) {
+                                    if (
+                                        exportState.aborted ||
+                                        exportState.savePartialRequested ||
+                                        exportState.runId !== myRunId ||
+                                        batchFatalErr ||
+                                        unsupportedErr
+                                    ) {
+                                        return;
+                                    }
+                                    const bIdx = nextBatchIdx++;
+                                    if (bIdx >= batches.length) return;
+                                    const batch = batches[bIdx];
+
+                                    exportState.segIndex = Math.min(N, Math.max(exportState.segIndex, batch.start + batch.texts.length));
+                                    updatePlayerUI();
+
+                                    const bSpan = playerStartSpan('player_tts_batch', `TTS Batch Ch${chapIdx}#${bIdx}`, {
+                                        chapter: chapIdx,
+                                        batchIndex: bIdx,
+                                        items: batch.texts.length,
+                                        totalChars: batch.texts.reduce((a, s) => a + (s?.length || 0), 0)
+                                    });
+                                    let batchMetrics = {};
+                                    try {
+                                        const batchRes = await synthesizeBatchForExport(batch.texts, myRunId, {
+                                            chapter: chapIdx,
+                                            batchIndex: bIdx,
+                                            onMetrics: (m) => { batchMetrics = m || {}; }
+                                        });
+                                        if (bSpan) {
+                                            bSpan.end({
+                                                ...batchMetrics,
+                                                serverAudioSec: Number(batchRes?.stats?.audioSec) || 0,
+                                                serverWallSec: Number(batchRes?.stats?.wallSec) || 0,
+                                                serverSpeedup: Number(batchRes?.stats?.speedup) || 0,
+                                                serverDtype: batchRes?.stats?.dtype || '',
+                                                serverCodec: batchRes?.stats?.codec || ''
+                                            });
+                                        }
+                                        if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
+                                            return;
+                                        }
+                                        const items = Array.isArray(batchRes?.items) ? batchRes.items : [];
+                                        for (let k = 0; k < batch.texts.length; k++) {
+                                            results[batch.start + k] = items[k] || { chunks: [], totalSamples: 0 };
+                                        }
+                                        completedCount += batch.texts.length;
+                                        commitReadySegments();
+                                        exportState.segIndex = Math.min(N, completedCount);
+                                        updatePlayerUI();
+                                    } catch (batchErr) {
+                                        if (bSpan) {
+                                            bSpan.fail(batchErr, {
+                                                ...batchMetrics,
+                                                unsupported: Boolean(batchErr?.unsupported)
+                                            });
+                                        }
+                                        if (batchErr?.unsupported) {
+                                            unsupportedErr = true;
+                                            exportState.useBatchApi = false;
+                                            return;
+                                        }
+                                        if (!batchFatalErr) batchFatalErr = batchErr;
+                                        if (batchErr?.message !== 'EXPORT_SAVE_PARTIAL' && batchErr?.message !== 'EXPORT_ABORTED') {
+                                            abortActiveExportNetwork();
+                                        }
+                                        return;
+                                    }
+                                }
+                            };
+
+                            const batchWorkers = Math.min(2, batches.length);
+                            await Promise.all(Array.from({ length: batchWorkers }, () => runBatchWorker()));
+
+                            if (unsupportedErr) {
+                                ttsLog('Colab /v1/audio/batch unsupported, falling back to /v1/audio/speech');
+                                exportState.useBatchApi = false;
+                                batchFallbackStartIdx = nextCommitIdx;
+                                batchHandledAll = false;
+                            } else if (batchFatalErr) {
+                                throw batchFatalErr;
+                            } else {
+                                batchHandledAll = true;
+                            }
+                        }
+
+                        if (!batchHandledAll && !exportState.aborted && !exportState.savePartialRequested && exportState.runId === myRunId) {
+                            let nextAssignIdx = batchFallbackStartIdx;
+                            let firstWorkerErr = null;
+                            const remainingCount = Math.max(0, N - batchFallbackStartIdx);
+                            const workerCount = Math.min(effectiveConcurrency, remainingCount);
+                            const runWorker = async () => {
+                                while (true) {
+                                    if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId || firstWorkerErr) {
+                                        return;
+                                    }
+                                    const idx = nextAssignIdx++;
+                                    if (idx >= N) return;
+                                    if (results[idx]) continue;
+
+                                    exportState.segIndex = Math.min(N, Math.max(exportState.segIndex, idx + 1));
+                                    updatePlayerUI();
+
+                                    const segText = chapterSegments[idx].text;
+                                    const segSpan = playerStartSpan('player_tts_segment', `TTS Seg Ch${chapIdx}#${idx}`, {
+                                        chapter: chapIdx,
+                                        segIndex: idx,
+                                        textChars: segText ? segText.length : 0
+                                    });
+                                    let segMetrics = {};
+                                    try {
+                                        const segRes = await synthesizeSegmentForExport(segText, myRunId, {
+                                            chapter: chapIdx,
+                                            segIndex: idx,
+                                            onMetrics: (m) => { segMetrics = m || {}; }
+                                        });
+                                        if (segSpan) {
+                                            segSpan.end({
+                                                ...segMetrics,
+                                                audioSec: (Number(segRes?.totalSamples) || 0) / EXPORT_SAMPLE_RATE
+                                            });
+                                        }
+                                        if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
+                                            return;
+                                        }
+                                        results[idx] = segRes;
+                                        completedCount += 1;
+                                        commitReadySegments();
+                                        exportState.segIndex = Math.min(N, completedCount);
+                                        updatePlayerUI();
+                                    } catch (err) {
+                                        if (segSpan) segSpan.fail(err, segMetrics);
+                                        if (!firstWorkerErr) firstWorkerErr = err;
+                                        if (err?.message !== 'EXPORT_SAVE_PARTIAL' && err?.message !== 'EXPORT_ABORTED') {
+                                            abortActiveExportNetwork();
+                                        }
+                                        return;
+                                    }
+                                }
+                            };
+
+                            await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+                            commitReadySegments();
+
+                            if (firstWorkerErr) {
+                                throw firstWorkerErr;
+                            }
+                        }
+                        if (exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
                             break;
                         }
-                    }
-                    if (loopFetchFailed || exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
-                        break;
-                    }
 
-                    if (!nextData) {
-                        earlyStopReason = 'Không tìm thấy link "Chương sau" cho chương kế tiếp.';
-                        break;
-                    }
+                        exportState.chaptersCompleted += 1;
+                        exportState.accumulatedSec = driveExportActive ? driveTotalSec : (totalSamples24k / EXPORT_SAMPLE_RATE);
+                        lastCompletedNextUrl = currentChapterNextUrl;
 
-                    const lines = state.wasTranslated
-                        ? extractCleanTranslatedLines(nextData.fullText)
-                        : (Array.isArray(nextData.origChunks) ? nextData.origChunks : []);
-                    nextData.fullText = '';
-                    nextData.origChunks = null;
+                        chapActualSec = driveExportActive
+                            ? chapDriveSec
+                            : ((totalSamples24k - chapStartSamples24k) / EXPORT_SAMPLE_RATE);
+                        if (ttsChapSpan) {
+                            ttsChapSpan.end({ audioSec: chapActualSec });
+                            ttsChapSpan = null;
+                        }
 
-                    const nextSegs = packSegmentsForExport(lines, exportState.maxChunkChars, exportIconOpts);
-                    if (nextSegs.length === 0) {
-                        earlyStopReason = 'Chương tiếp theo không có nội dung hợp lệ sau khi trích xuất/dịch.';
-                        break;
-                    }
+                        const measuredRate = calibrateExportSpeakingRate(chapActualSec, chapterSegments);
+                        chapterSegments = null;
+                        if (pipeline) {
+                            pipeline.updateCalibration(exportState.accumulatedSec, exportState.chaptersCompleted, measuredRate);
+                        }
 
-                    if (!driveExportActive) {
-                        pcmInt16Chunks.push(interChapSilence);
-                        totalSamples24k += interChapSilence.length;
+                        if (exportState.accumulatedSec >= targetSeconds || exportState.chaptersCompleted >= MAX_EXPORT_CHAPTERS) {
+                            break;
+                        }
+                        if (!currentChapterNextUrl) {
+                            earlyStopReason = 'Không tìm thấy link "Chương sau" cho chương kế tiếp.';
+                            break;
+                        }
+
+                        const upcomingIdx = exportState.chaptersCompleted - 1;
+                        const nextChapNum = exportState.chaptersCompleted + 1;
+                        exportState.fetchingNext = true;
+                        exportState.currentChapter = nextChapNum;
+                        updatePlayerUI();
+
+                        let nextData = null;
+                        let loopFetchFailed = false;
+                        const waitNextSpan = playerStartSpan('player_wait_next_chapter', `Wait Ch${nextChapNum}`, {
+                            chapter: nextChapNum,
+                            waitReason: pipeline ? 'pipeline' : 'direct_fetch'
+                        });
+                        try {
+                            while (!exportState.aborted && !exportState.savePartialRequested && exportState.runId === myRunId) {
+                                try {
+                                    nextData = pipeline
+                                        ? await pipeline.getNextChapter(upcomingIdx, {
+                                            onWaitReason: (r) => {
+                                                if (waitNextSpan) waitNextSpan.setMeta({ waitReason: r });
+                                            }
+                                        })
+                                        : await fetchAndTranslateChapterForExport(currentChapterNextUrl, preloadMode, myRunId, {
+                                            preserveOtherPreloads: true,
+                                            exportSessionId: exportLeaseId,
+                                            chapter: nextChapNum
+                                        });
+                                    break;
+                                } catch (fetchErr) {
+                                    if (exportState.aborted || exportState.savePartialRequested || fetchErr?.message === 'EXPORT_ABORTED' || fetchErr?.message === 'EXPORT_SAVE_PARTIAL') {
+                                        throw fetchErr;
+                                    }
+                                    if (fetchErr?.captchaRequired) {
+                                        exportState.captchaEncountered = true;
+                                        const fgCapSpan = playerStartSpan('player_captcha_wait', `CAPTCHA Ch${nextChapNum}`, {
+                                            chapter: nextChapNum,
+                                            url: fetchErr.targetUrl || currentChapterNextUrl,
+                                            foreground: true
+                                        });
+                                        try {
+                                            await waitForCaptchaVerification(
+                                                fetchErr.targetUrl || currentChapterNextUrl,
+                                                nextChapNum,
+                                                myRunId,
+                                                exportLeaseId
+                                            );
+                                            if (fgCapSpan) fgCapSpan.end();
+                                        } catch (capErr) {
+                                            if (fgCapSpan) fgCapSpan.fail(capErr);
+                                            throw capErr;
+                                        }
+                                        continue;
+                                    }
+                                    earlyStopReason = fetchErr?.message || String(fetchErr || 'Lỗi tải/dịch chương kế tiếp');
+                                    console.warn(`[STV TTS Export] Dừng nối chương tại chương ${exportState.chaptersCompleted}:`, earlyStopReason);
+                                    loopFetchFailed = true;
+                                    break;
+                                }
+                            }
+                            if (waitNextSpan) {
+                                if (loopFetchFailed) waitNextSpan.fail(earlyStopReason);
+                                else waitNextSpan.end({ hasData: Boolean(nextData) });
+                            }
+                        } catch (waitErr) {
+                            if (waitNextSpan) waitNextSpan.fail(waitErr);
+                            throw waitErr;
+                        }
+                        if (loopFetchFailed || exportState.aborted || exportState.savePartialRequested || exportState.runId !== myRunId) {
+                            break;
+                        }
+
+                        if (!nextData) {
+                            earlyStopReason = 'Không tìm thấy link "Chương sau" cho chương kế tiếp.';
+                            break;
+                        }
+
+                        const packSpan = playerStartSpan('player_pack_next_chapter', `Pack Ch${nextChapNum} segments`, {
+                            chapter: nextChapNum
+                        });
+                        const lines = state.wasTranslated
+                            ? extractCleanTranslatedLines(nextData.fullText)
+                            : (Array.isArray(nextData.origChunks) ? nextData.origChunks : []);
+                        nextData.fullText = '';
+                        nextData.origChunks = null;
+
+                        const nextSegs = packSegmentsForExport(lines, exportState.maxChunkChars, exportIconOpts);
+                        if (packSpan) {
+                            packSpan.end({ linesCount: lines.length, segCount: nextSegs.length });
+                        }
+                        if (nextSegs.length === 0) {
+                            earlyStopReason = 'Chương tiếp theo không có nội dung hợp lệ sau khi trích xuất/dịch.';
+                            break;
+                        }
+
+                        if (!driveExportActive) {
+                            pcmInt16Chunks.push(interChapSilence);
+                            totalSamples24k += interChapSilence.length;
+                        }
+                        chapterSegments = nextSegs;
+                        currentChapterUrl = currentChapterNextUrl || '';
+                        currentChapterNextUrl = nextData.nextUrl || null;
+                    } finally {
+                        if (ttsChapSpan) {
+                            ttsChapSpan.end({
+                                audioSec: chapActualSec || (driveExportActive ? 0 : ((totalSamples24k - 0) / EXPORT_SAMPLE_RATE)),
+                                partial: Boolean(exportState.savePartialRequested || exportState.aborted)
+                            });
+                        }
+                        if (chapSpan) {
+                            chapSpan.end({ audioSec: chapActualSec });
+                        }
                     }
-                    chapterSegments = nextSegs;
-                    currentChapterNextUrl = nextData.nextUrl || null;
                 }
             } catch (loopErr) {
                 if (loopErr?.message !== 'EXPORT_SAVE_PARTIAL') {
@@ -6651,6 +7429,8 @@
                         }).catch(() => {});
                     }
                     exportState.active = false;
+                    exportOutcome = 'error';
+                    exportError = 'no_audio';
                     const noAudioMsg = tTts('tts_dl_no_audio', 'Chưa có dữ liệu âm thanh để lưu.');
                     updatePlayerUI(noAudioMsg, true);
                     return { ok: false, error: 'no_audio' };
@@ -6661,18 +7441,38 @@
                 const exactMinLabel = (driveTotalSec / 60).toFixed(1).replace(/\.0$/, '');
                 const savedChapters = Math.max(1, exportState.chaptersCompleted || 1);
                 const suggestedFilename = `stv-audio-${actualMinNum}p-${savedChapters}ch.wav`;
-                const fin = await callColabDriveExport('finalize', {
-                    session_id: exportLeaseId,
-                    filename: suggestedFilename,
+                const finSpan = playerStartSpan('player_drive_finalize', 'Colab Drive finalize & stitch', {
                     chapters: savedChapters
-                }, myRunId, { allowDuringPartial: true, timeoutMs: 300000 });
+                });
+                let fin;
+                try {
+                    fin = await callColabDriveExport('finalize', {
+                        session_id: exportLeaseId,
+                        filename: suggestedFilename,
+                        chapters: savedChapters
+                    }, myRunId, { allowDuringPartial: true, timeoutMs: 300000 });
+                    if (finSpan) {
+                        finSpan.end({
+                            audioSec: Number(fin?.audio_sec || driveTotalSec) || 0,
+                            byteLength: Number(fin?.byte_length || 0) || 0,
+                            format: String(fin?.format || exportState.colabDriveFormat || 'wav')
+                        });
+                    }
+                } catch (finErr) {
+                    if (finSpan) finSpan.fail(finErr);
+                    throw finErr;
+                }
                 driveExportFinalized = true;
 
                 const drivePathLabel = String(fin?.drive_path || fin?.filename || exportState.colabDriveDir || suggestedFilename);
                 const outFormat = String(fin?.format || exportState.colabDriveFormat || 'wav');
                 const finalByteLength = Number(fin?.byte_length || 0) || 0;
-                const finalMinutes = Number((Number(fin?.audio_sec || driveTotalSec) / 60).toFixed(1)) || Number(exactMinLabel);
+                const finalAudioTotalSec = Number(fin?.audio_sec || driveTotalSec) || driveTotalSec;
+                const finalMinutes = Number((finalAudioTotalSec / 60).toFixed(1)) || Number(exactMinLabel);
                 const finalMinLabel = String(finalMinutes).replace(/\.0$/, '');
+
+                finalAudioSec = finalAudioTotalSec;
+                exportOutcome = exportState.savePartialRequested ? 'partial' : 'ok';
 
                 exportState.active = false;
                 exportState.nextOpenUrl = lastCompletedNextUrl || null;
@@ -6702,17 +7502,33 @@
 
             if (totalSamples24k <= 0) {
                 exportState.active = false;
+                exportOutcome = 'error';
+                exportError = 'no_audio';
                 const noAudioMsg = tTts('tts_dl_no_audio', 'Chưa có dữ liệu âm thanh để lưu.');
                 updatePlayerUI(noAudioMsg, true);
                 return { ok: false, error: 'no_audio' };
             }
 
+            const wavSpan = playerStartSpan('player_wav_encode', 'Encode WAV from Int16 chunks', {
+                totalSamples: totalSamples24k,
+                chunkCount: pcmInt16Chunks.length
+            });
             const wav = encodeWavFromInt16Chunks(pcmInt16Chunks, EXPORT_SAMPLE_RATE);
+            if (wavSpan) wavSpan.end({ byteLength: wav.byteLength });
+
             const actualMinNum = Math.max(1, Math.round(totalSamples24k / (EXPORT_SAMPLE_RATE * 60)));
             const exactMinLabel = (totalSamples24k / (EXPORT_SAMPLE_RATE * 60)).toFixed(1).replace(/\.0$/, '');
             const savedChapters = Math.max(1, exportState.chaptersCompleted || (totalSamples24k > 0 ? 1 : 0));
             const filename = `stv-audio-${actualMinNum}p-${savedChapters}ch.wav`;
+            const dlSpan = playerStartSpan('player_wav_download', 'Trigger browser WAV download', {
+                filename,
+                byteLength: wav.byteLength
+            });
             triggerWavFileDownload(wav.blob, filename);
+            if (dlSpan) dlSpan.end();
+
+            finalAudioSec = totalSamples24k / EXPORT_SAMPLE_RATE;
+            exportOutcome = exportState.savePartialRequested ? 'partial' : 'ok';
 
             exportState.active = false;
             exportState.nextOpenUrl = lastCompletedNextUrl || null;
@@ -6735,16 +7551,23 @@
             exportState.waitingVerification = false;
             exportState.fetchingNext = false;
             if (err?.message === 'EXPORT_ABORTED' && exportState.aborted) {
+                exportOutcome = 'cancelled';
+                exportError = 'EXPORT_ABORTED';
                 const cancelMsg = tTts('tts_dl_cancelled', 'Đã hủy tải audio.');
                 updatePlayerUI(cancelMsg);
                 return { ok: false, cancelled: true };
             }
             const errMsg = err?.message || 'Lỗi tạo file audio WAV';
+            exportOutcome = 'error';
+            exportError = errMsg;
             updatePlayerUI(errMsg, true);
             notifyTtsToast(errMsg, 'error');
             return { ok: false, error: errMsg };
         } finally {
             setVerificationTitleAlert(false);
+            if (pipeline) {
+                pipeline.stop(true);
+            }
             if (driveExportActive && !driveExportFinalized) {
                 driveExportFinalized = true;
                 callColabDriveExport('abort', { session_id: exportLeaseId }, myRunId, {
@@ -6752,6 +7575,106 @@
                     ignoreAbort: true,
                     timeoutMs: 10000
                 }).catch(() => {});
+            }
+            if (activeExportTrace && profiler) {
+                const traceRecorder = activeExportTrace;
+                activeExportTrace = null;
+                const wallMs = Math.max(0, roundTraceMs(getPerfNow() - exportStartPerf));
+                const audioSec = finalAudioSec > 0
+                    ? finalAudioSec
+                    : (driveExportActive ? driveTotalSec : (exportState.accumulatedSec || 0));
+                const finalMeta = {
+                    outcome: exportOutcome,
+                    wallMs,
+                    audioSec: roundTraceMs(audioSec),
+                    chaptersCompleted: exportState.chaptersCompleted,
+                    earlyStopReason,
+                    error: exportError,
+                    useColabGpu: exportState.useColabGpu,
+                    useColabDriveExport: exportState.useColabDriveExport,
+                    useBatchApi: exportState.useBatchApi,
+                    useBatchOpus: exportState.useBatchOpus,
+                    effectiveEngine: exportState.effectiveEngine,
+                    fetchPace: state.exportFetchPace,
+                    translateConcurrency: state.exportTranslateConcurrency,
+                    targetWorkers: exportState.targetWorkers,
+                    ttsConcurrency: exportState.targetWorkers,
+                    batchSize: exportState.batchSize,
+                    maxChunkChars: exportState.maxChunkChars,
+                    speed: state.speed,
+                    sampleRate: EXPORT_SAMPLE_RATE,
+                    targetMinutes: exportState.targetMinutes
+                };
+                traceRecorder.setMeta(finalMeta);
+                const playerData = traceRecorder.exportData();
+
+                let mergedTrace = null;
+                if (isExtensionAlive() && typeof chrome?.runtime?.sendMessage === 'function') {
+                    mergedTrace = await new Promise((resolve) => {
+                        let done = false;
+                        const finishTrace = (traceObj) => {
+                            if (done) return;
+                            done = true;
+                            clearTimeout(tId);
+                            resolve(traceObj);
+                        };
+                        const tId = setTimeout(() => {
+                            finishTrace(profiler.mergeTraces({
+                                sessionId: exportLeaseId,
+                                meta: finalMeta,
+                                playerData,
+                                backgroundData: null
+                            }));
+                        }, 1500);
+                        if (typeof tId.unref === 'function') tId.unref();
+                        try {
+                            chrome.runtime.sendMessage({
+                                action: 'export_trace_finish',
+                                exportSessionId: exportLeaseId,
+                                meta: finalMeta,
+                                playerData
+                            }, (resp) => {
+                                void chrome?.runtime?.lastError;
+                                if (resp && resp.ok && resp.trace) {
+                                    finishTrace(resp.trace);
+                                } else {
+                                    finishTrace(profiler.mergeTraces({
+                                        sessionId: exportLeaseId,
+                                        meta: finalMeta,
+                                        playerData,
+                                        backgroundData: null
+                                    }));
+                                }
+                            });
+                        } catch {
+                            finishTrace(profiler.mergeTraces({
+                                sessionId: exportLeaseId,
+                                meta: finalMeta,
+                                playerData,
+                                backgroundData: null
+                            }));
+                        }
+                    });
+                } else {
+                    mergedTrace = profiler.mergeTraces({
+                        sessionId: exportLeaseId,
+                        meta: finalMeta,
+                        playerData,
+                        backgroundData: null
+                    });
+                }
+
+                lastCompletedExportTrace = mergedTrace;
+                try { global.__STV_lastExportTrace = mergedTrace; } catch {}
+
+                if (state.debugLog && mergedTrace) {
+                    try {
+                        console.log(profiler.formatReportText(mergedTrace));
+                        if (Array.isArray(mergedTrace.summary?.chapters) && mergedTrace.summary.chapters.length > 0 && typeof console.table === 'function') {
+                            console.table(mergedTrace.summary.chapters);
+                        }
+                    } catch {}
+                }
             }
             releaseExportWorkers(exportLeaseId);
             if (exportState.runId === myRunId) {
@@ -6882,6 +7805,45 @@
         });
     }
 
+    function getLastExportTrace() {
+        return lastCompletedExportTrace || global.__STV_lastExportTrace || null;
+    }
+
+    function printLastExportReport(opts = {}) {
+        const trace = getLastExportTrace();
+        const profiler = getExportProfiler();
+        if (!trace || !profiler) {
+            return '';
+        }
+        const report = profiler.formatReportText(trace, opts);
+        try { console.log(report); } catch {}
+        return report;
+    }
+
+    function downloadLastExportTrace() {
+        const trace = getLastExportTrace();
+        if (!trace || typeof document === 'undefined' || typeof Blob !== 'function' || typeof URL?.createObjectURL !== 'function') {
+            return false;
+        }
+        const d = new Date(trace.endedAt || Date.now());
+        const pad = (n) => String(n).padStart(2, '0');
+        const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+        const json = JSON.stringify(trace, null, 2);
+        const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `stv-export-trace-${stamp}.json`;
+        a.style.display = 'none';
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        setTimeout(() => {
+            try { a.remove(); } catch {}
+            try { URL.revokeObjectURL(url); } catch {}
+        }, 30000);
+        return true;
+    }
+
     global.STV_TTSController = {
         start: startTTS,
         startDownload: startTTSDownload,
@@ -6894,6 +7856,9 @@
         toggleAutoNext,
         jumpToSegment,
         maybeTriggerNextChapterPreload,
+        getLastExportTrace,
+        printLastExportReport,
+        downloadLastExportTrace,
         getState: () => ({
             isPlaying: state.isPlaying,
             isPaused: state.isPaused,
@@ -6926,4 +7891,7 @@
     global.STV_startTTSDownload = startTTSDownload;
     global.STV_stopTTS = () => stopPlayback(false);
     global.STV_getTTSState = global.STV_TTSController.getState;
+    global.STV_getLastExportTrace = getLastExportTrace;
+    global.STV_printLastExportReport = printLastExportReport;
+    global.STV_downloadLastExportTrace = downloadLastExportTrace;
 })(typeof window !== 'undefined' ? window : globalThis);

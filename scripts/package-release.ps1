@@ -33,6 +33,7 @@ $ExtensionFiles = @(
     'shortcut.js',
     'translator.js',
     'tts-icon-describer.js',
+    'export-profiler.js',
     'tts-player.js',
     'tts-worklet.js',
     'url-validator.js',
