@@ -522,7 +522,9 @@
         $('tts-icon-mode').value = ['auto', 'local', 'off'].includes(cfg.ttsIconMode) ? cfg.ttsIconMode : DEFAULT_SETTINGS.ttsIconMode;
         $('tts-icon-style').value = cfg.ttsIconStyle === 'natural' ? 'natural' : DEFAULT_SETTINGS.ttsIconStyle;
         $('settings-debug-log').checked = !!cfg.stvDebugLog;
-        $('settings-extract-chinese-attr').checked = cfg.extractChineseAttr !== false;
+        const extractChinese = cfg.extractChineseAttr !== false;
+        $('settings-extract-chinese-attr').checked = extractChinese;
+        if ($('main-extract-chinese-attr')) $('main-extract-chinese-attr').checked = extractChinese;
 
         toggleVieNeuCard(activeEngine);
         toggleColabPanel(dlSource);
@@ -3491,9 +3493,21 @@
                     renderApiEndpointPermissionUI();
                 });
         });
-        ['tts-ws-fallback', 'tts-autoplay', 'tts-autonext', 'tts-icon-mode', 'tts-icon-style', 'settings-debug-log', 'settings-extract-chinese-attr'].forEach((id) => {
+        ['tts-ws-fallback', 'tts-autoplay', 'tts-autonext', 'tts-icon-mode', 'tts-icon-style', 'settings-debug-log'].forEach((id) => {
             const ctrl = $(id);
             if (ctrl) ctrl.addEventListener('change', () => { void saveAllSettings(); });
+        });
+        $('settings-extract-chinese-attr')?.addEventListener('change', () => {
+            if ($('main-extract-chinese-attr')) {
+                $('main-extract-chinese-attr').checked = $('settings-extract-chinese-attr').checked;
+            }
+            void saveAllSettings();
+        });
+        $('main-extract-chinese-attr')?.addEventListener('change', () => {
+            if ($('settings-extract-chinese-attr')) {
+                $('settings-extract-chinese-attr').checked = $('main-extract-chinese-attr').checked;
+            }
+            void saveAllSettings();
         });
         $('btn-download-export-trace')?.addEventListener('click', () => { void handleDownloadExportTrace(); });
         $('btn-copy-export-report')?.addEventListener('click', () => { void handleCopyExportReport(); });

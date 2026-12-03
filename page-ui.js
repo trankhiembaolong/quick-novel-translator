@@ -139,6 +139,7 @@
     let readerShadow = null;
     let menuOpen = false;
     let showingOriginal = false;
+    let extractChineseEnabled = true;
 
     function buildReaderMenuHTML() {
         return `
@@ -153,6 +154,10 @@
                     <button class="stv-menu-chip" data-action="font-dec" id="btn-font-dec" title="${t('reader_font_dec')}">A-</button>
                     <button class="stv-menu-chip" data-action="font-inc" id="btn-font-inc" title="${t('reader_font_inc')}">A+</button>
                 </div>
+                <label class="stv-menu-item stv-menu-toggle" for="chk-extract-chinese">
+                    <input type="checkbox" id="chk-extract-chinese" data-action="toggle-extract-chinese" ${extractChineseEnabled ? 'checked' : ''}>
+                    <span data-role="extract-chinese-label" data-i18n="menuExtractChinese">${t('menuExtractChinese')}</span>
+                </label>
                 <button class="stv-menu-item" data-action="retranslate" id="btn-retranslate" role="menuitem">${t('reader_retranslate')}</button>
                 <button class="stv-menu-item" data-action="tts" id="btn-mini-tts" data-i18n="tabListen" role="menuitem">${t('tabListen') || t('reader_tts_listen')}</button>
                 <button class="stv-menu-item" data-action="next-chap" id="btn-next-chap" data-i18n="menuNextChapter" role="menuitem">${t('menuNextChapter') || t('reader_next_chap')}</button>
@@ -194,6 +199,7 @@
             toggleBtn.textContent = label;
         }
         setTxt('#btn-retranslate', t('reader_retranslate'));
+        setTxt('[data-role="extract-chinese-label"]', t('menuExtractChinese'));
         setTxt('#btn-mini-tts', t('tabListen') || t('reader_tts_listen'));
         setTxt('#btn-next-chap', t('menuNextChapter') || t('reader_next_chap'));
     }
@@ -301,6 +307,11 @@
             }
             .stv-menu-item:hover {
                 background: rgba(255,255,255,0.1);
+            }
+            .stv-menu-toggle input[type="checkbox"] {
+                margin: 0;
+                accent-color: #6366f1;
+                cursor: pointer;
             }
             .stv-ico {
                 width: 16px;
@@ -416,6 +427,32 @@
                     }
                 }
             });
+        }
+
+        const chkExtract = readerShadow.getElementById('chk-extract-chinese');
+        if (chkExtract) {
+            chkExtract.addEventListener('change', () => {
+                extractChineseEnabled = Boolean(chkExtract.checked);
+                if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                    chrome.runtime.sendMessage({
+                        action: 'set_extract_chinese_attr',
+                        value: extractChineseEnabled
+                    }, () => {
+                        void chrome.runtime.lastError;
+                    });
+                }
+            });
+            if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+                try {
+                    chrome.runtime.sendMessage({ action: 'get_extract_chinese_attr' }, (resp) => {
+                        if (chrome.runtime.lastError) return;
+                        if (resp && typeof resp.value === 'boolean') {
+                            extractChineseEnabled = resp.value;
+                            chkExtract.checked = resp.value;
+                        }
+                    });
+                } catch {}
+            }
         }
 
         document.addEventListener('click', (e) => {

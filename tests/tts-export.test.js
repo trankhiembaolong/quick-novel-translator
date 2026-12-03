@@ -2478,3 +2478,108 @@ test('natural pace overlaps Ch2/Ch3 prefetch during Ch1 auto-translation while r
     assert.equal(gentleRes.out.res.ok, true, `Expected gentle export ok, got: ${JSON.stringify(gentleRes.out.res)}`);
     assert.deepStrictEqual(gentleRes.probesDuringCh1, [], 'Gentle mode must NOT probe ahead during Ch1 translation');
 });
+
+test('Extract Chinese (STV) toggle is wired in popup menus and enforced in fetchAndExtractChapterRaw', async () => {
+    const root = path.resolve(__dirname, '..');
+    const html = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
+    const pageUiJs = fs.readFileSync(path.join(root, 'page-ui.js'), 'utf8');
+    const bgCode = fs.readFileSync(path.join(root, 'background.js'), 'utf8');
+    const validatorCode = fs.readFileSync(path.join(root, 'url-validator.js'), 'utf8');
+
+    assert.ok(html.includes('id="main-extract-chinese-attr"'), 'popup.html must include #main-extract-chinese-attr in translate menu');
+    assert.ok(html.includes('id="settings-extract-chinese-attr"'), 'popup.html must include #settings-extract-chinese-attr in settings');
+    assert.ok(pageUiJs.includes('id="chk-extract-chinese"'), 'page-ui.js must include #chk-extract-chinese in floating reader menu');
+
+    let storedExtractChineseAttr;
+    const scriptCalls = [];
+    const noop = () => {};
+    const sandbox = {
+        globalThis: {},
+        importScripts: noop,
+        btoa: (str) => Buffer.from(str, 'binary').toString('base64'),
+        atob: (b64) => Buffer.from(b64, 'base64').toString('binary'),
+        Uint8Array,
+        ArrayBuffer,
+        DataView,
+        Buffer,
+        Map,
+        Set,
+        Promise,
+        Error,
+        Object,
+        Array,
+        Number,
+        String,
+        Math,
+        URL,
+        URLSearchParams,
+        TextDecoder,
+        TextEncoder,
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        setInterval,
+        clearInterval,
+        console,
+        async fetch(url) {
+            return {
+                ok: true,
+                status: 200,
+                url,
+                headers: { get: () => 'text/html; charset=utf-8' },
+                arrayBuffer: async () => Buffer.from('<div id="chapter-content">mock</div>', 'utf8')
+            };
+        },
+        chrome: {
+            runtime: { lastError: null, onMessage: { addListener: noop }, onConnect: { addListener: noop } },
+            tabs: { onUpdated: { addListener: noop }, onRemoved: { addListener: noop } },
+            commands: { onCommand: { addListener: noop } },
+            storage: {
+                local: {
+                    async get(keys, cb) {
+                        const res = storedExtractChineseAttr === undefined ? {} : { extractChineseAttr: storedExtractChineseAttr };
+                        if (typeof cb === 'function') cb(res);
+                        return res;
+                    },
+                    set: noop,
+                    remove: noop,
+                    setAccessLevel: noop
+                }
+            },
+            scripting: {
+                async executeScript({ args }) {
+                    scriptCalls.push(args);
+                    return [{
+                        result: {
+                            ok: true,
+                            chunks: ['Extracted line'],
+                            nextUrl: null,
+                            pendingNextUrl: false
+                        }
+                    }];
+                }
+            }
+        }
+    };
+    sandbox.globalThis = sandbox;
+    vm.runInNewContext(validatorCode, sandbox);
+    vm.runInNewContext(bgCode, sandbox);
+
+    const broker = sandbox.STV_TranslationBroker;
+
+    // 1. Default (undefined in storage) -> extractChineseAttr: true
+    await broker.fetchAndExtractChapterRaw(1, 'https://novel.test/ch10', undefined, 'https://novel.test/ch9');
+    assert.strictEqual(scriptCalls[0][3].extractChineseAttr, true);
+
+    // 2. Disabled in storage -> extractChineseAttr: false
+    storedExtractChineseAttr = false;
+    await broker.fetchAndExtractChapterRaw(1, 'https://novel.test/ch11', undefined, 'https://novel.test/ch10');
+    assert.strictEqual(scriptCalls[1][3].extractChineseAttr, false);
+
+    // 3. Explicit override (e.g. tts_only mode) overrides storage=true -> extractChineseAttr: false
+    storedExtractChineseAttr = true;
+    await broker.fetchAndExtractChapterRaw(1, 'https://novel.test/ch12', undefined, 'https://novel.test/ch11', null, {
+        extractChineseAttrOverride: false
+    });
+    assert.strictEqual(scriptCalls[2][3].extractChineseAttr, false);
+});

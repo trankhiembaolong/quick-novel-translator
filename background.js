@@ -726,6 +726,30 @@ function cleanupTabPreloads(tabId, keepPreloadId = null, options = {}) {
     }
 }
 
+function invalidatePreloadAndRawCaches() {
+    exportRawCache.clear();
+    for (const [id, entry] of Array.from(preloadedChapters.entries())) {
+        if (entry && entry.consumedByPage) continue;
+        if (entry && entry.abortController && !entry.abortController.signal.aborted) {
+            try { entry.abortController.abort(); } catch {}
+        }
+        if (entry) entry.status = 'aborted';
+        preloadedChapters.delete(id);
+        removePreloadEntryFromSession(id);
+    }
+}
+
+if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.onChanged && typeof chrome.storage.onChanged.addListener === 'function') {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName !== 'local' || !changes || !Object.prototype.hasOwnProperty.call(changes, 'extractChineseAttr')) return;
+        const prev = changes.extractChineseAttr.oldValue;
+        const next = changes.extractChineseAttr.newValue;
+        if (prev !== next) {
+            invalidatePreloadAndRawCaches();
+        }
+    });
+}
+
 function decodeHtmlBuffer(buffer, contentType = '') {
     const bytes = new Uint8Array(buffer);
     let charset = '';
@@ -871,7 +895,7 @@ async function extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, tim
 }
 
 /** Fetch target chapter HTML (with AJAX hidden-iframe fallback & host deduplication) and validate SSRF redirects. */
-async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '', traceCtx = null) {
+async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '', traceCtx = null, options = {}) {
     const targetHost = getHostKeyFromUrl(targetUrl);
     const selectorKey = targetHost ? `stv_selector_${targetHost}` : '';
     const keysToGet = selectorKey ? [selectorKey, 'extractChineseAttr'] : ['extractChineseAttr'];
@@ -879,7 +903,10 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
         ? await chrome.storage.local.get(keysToGet)
         : {};
     const savedSelector = selectorKey ? (selData?.[selectorKey] || '') : '';
-    const extractOptions = { extractChineseAttr: selData?.extractChineseAttr !== false };
+    const extractChineseAttr = typeof options?.extractChineseAttrOverride === 'boolean'
+        ? options.extractChineseAttrOverride
+        : (selData?.extractChineseAttr !== false);
+    const extractOptions = { extractChineseAttr };
 
     // Fast path for known AJAX-only hosts (like STV) on same-origin tabs: skip redundant HTML fetch
     if (targetHost && isAjaxOnlyHost(targetHost) && isSameOriginUrl(senderUrl, targetUrl)) {
@@ -905,7 +932,8 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
             return {
                 origChunks: iframeExtracted.chunks,
                 nextUrl: iframeExtracted.nextUrl || null,
-                pendingNextUrl: iframeExtracted.pendingNextUrl || null
+                pendingNextUrl: iframeExtracted.pendingNextUrl || null,
+                extractChineseAttr
             };
         }
         if (iframeExtracted?.reason !== 'cross_origin') {
@@ -1045,7 +1073,8 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
     return {
         origChunks: extracted.chunks,
         nextUrl: extracted.nextUrl || null,
-        pendingNextUrl: extracted.pendingNextUrl || null
+        pendingNextUrl: extracted.pendingNextUrl || null,
+        extractChineseAttr
     };
 }
 
@@ -1418,11 +1447,19 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
         };
 
         try {
+            const extractCfg = (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local)
+                ? await chrome.storage.local.get(['extractChineseAttr'])
+                : {};
+            const wantExtractChinese = normalizedMode === 'tts_only'
+                ? false
+                : (extractCfg?.extractChineseAttr !== false);
+
             const cachedRaw = exportRawCache.get(preloadId);
             const isCachedFresh = Boolean(
                 cachedRaw &&
                 Array.isArray(cachedRaw.origChunks) &&
                 cachedRaw.origChunks.length > 0 &&
+                cachedRaw.extractChineseAttr === wantExtractChinese &&
                 (Date.now() - (cachedRaw.createdAt || 0) <= PRELOAD_MAX_AGE_MS)
             );
             rawCacheHit = isCachedFresh;
@@ -1430,7 +1467,14 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
             const rawTraceCtx = isCachedFresh ? null : {};
             const rawChapter = isCachedFresh
                 ? cachedRaw
-                : await fetchAndExtractChapterRaw(tabId, targetUrl, entry.abortController.signal, senderUrl, rawTraceCtx);
+                : await fetchAndExtractChapterRaw(
+                    tabId,
+                    targetUrl,
+                    entry.abortController.signal,
+                    senderUrl,
+                    rawTraceCtx,
+                    { extractChineseAttrOverride: wantExtractChinese }
+                );
             rawFetchMs = roundTraceMs(getPerfNow() - tRawStart);
             if (span && rawTraceCtx && Object.keys(rawTraceCtx).length > 0) {
                 span.setMeta({ rawMethod: rawTraceCtx.method || '', rawHttpStatus: rawTraceCtx.httpStatus || 0 });
@@ -2912,11 +2956,17 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     };
                 }
 
+                const extractCfg = (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local)
+                    ? await chrome.storage.local.get(['extractChineseAttr'])
+                    : {};
+                const wantExtractChinese = extractCfg?.extractChineseAttr !== false;
+
                 const cachedRaw = exportRawCache.get(preloadId);
                 if (
                     cachedRaw &&
                     Array.isArray(cachedRaw.origChunks) &&
                     cachedRaw.origChunks.length > 0 &&
+                    cachedRaw.extractChineseAttr === wantExtractChinese &&
                     (Date.now() - (cachedRaw.createdAt || 0) <= PRELOAD_MAX_AGE_MS)
                 ) {
                     if (probeSpan) {
@@ -2938,7 +2988,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     };
                 }
 
-                const raw = await fetchAndExtractChapterRaw(tabId, resolvedUrl, controller.signal, senderUrl, traceCtx);
+                const raw = await fetchAndExtractChapterRaw(
+                    tabId,
+                    resolvedUrl,
+                    controller.signal,
+                    senderUrl,
+                    traceCtx,
+                    { extractChineseAttrOverride: wantExtractChinese }
+                );
                 cacheExportRawEntry({
                     preloadId,
                     tabId,
@@ -2947,6 +3004,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     origChunks: raw.origChunks,
                     nextUrl: raw.nextUrl || null,
                     pendingNextUrl: raw.pendingNextUrl || null,
+                    extractChineseAttr: raw.extractChineseAttr,
                     createdAt: Date.now()
                 });
                 if (probeSpan) {
@@ -3500,6 +3558,22 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 : ((rawCustom && typeof rawCustom === 'object' && !Array.isArray(rawCustom)) ? rawCustom : {});
             delete data[TTS_CUSTOM_ICONS_KEY];
             sendResponse({ ok: true, data });
+        });
+        return true;
+    }
+
+    if (request.action === 'get_extract_chinese_attr') {
+        chrome.storage.local.get(['extractChineseAttr'], (data) => {
+            sendResponse({ ok: true, value: data?.extractChineseAttr !== false });
+        });
+        return true;
+    }
+
+    if (request.action === 'set_extract_chinese_attr') {
+        const nextVal = Boolean(request.value);
+        chrome.storage.local.set({ extractChineseAttr: nextVal }, () => {
+            invalidatePreloadAndRawCaches();
+            sendResponse({ ok: true, value: nextVal });
         });
         return true;
     }
@@ -5314,11 +5388,12 @@ async function handleAutoAdvanceOnTabComplete(tabId, pending) {
             })()
         ]);
 
-        const config = await chrome.storage.local.get(['fontSize', 'fontFamily', 'lineHeight', 'stvDebugLog']);
+        const config = await chrome.storage.local.get(['fontSize', 'fontFamily', 'lineHeight', 'stvDebugLog', 'extractChineseAttr']);
         let currentFontSize = config.fontSize || '22';
         if (/^\d+$/.test(currentFontSize)) currentFontSize += 'px';
         const currentLineHeight = config.lineHeight || '1.8';
         const currentFontFamily = config.fontFamily || 'Be Vietnam Pro';
+        const extractOptions = { extractChineseAttr: config.extractChineseAttr !== false };
 
         if (pending.mode === 'translate') {
             if (entry && (entry.status === 'translating' || entry.status === 'ready') && Array.isArray(entry.origChunks) && entry.origChunks.length > 0) {
@@ -5330,9 +5405,9 @@ async function handleAutoAdvanceOnTabComplete(tabId, pending) {
 
                 const prepRes = await chrome.scripting.executeScript({
                     target: { tabId },
-                    func: async (payload) => {
+                    func: async (payload, extOpts) => {
                         if (typeof window.STV_extractChapterTextChunks === 'function' && !window.STV_activeContentBox) {
-                            await window.STV_extractChapterTextChunks();
+                            await window.STV_extractChapterTextChunks('', extOpts);
                         }
                         if (!window.STV_activeContentBox || typeof window.STV_startPreloadedTranslation !== 'function') {
                             return { ok: false };
@@ -5357,7 +5432,7 @@ async function handleAutoAdvanceOnTabComplete(tabId, pending) {
                         lineHeight: currentLineHeight,
                         fontFamily: currentFontFamily,
                         forceAutoPlay: true
-                    }]
+                    }, extractOptions]
                 });
 
                 if (prepRes && prepRes[0] && prepRes[0].result && prepRes[0].result.ok) {

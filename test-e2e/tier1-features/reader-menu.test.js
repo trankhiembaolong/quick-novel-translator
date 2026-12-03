@@ -123,4 +123,33 @@ describe('Feature 5: Floating Reader Menu & Shadow DOM Encapsulation', () => {
         assert.strictEqual(pill.parentNode, shadow, 'Pill resides strictly inside Shadow DOM');
         assert.strictEqual(document.querySelector('#stv-floating-pill'), null, 'Host querySelector cannot pierce shadow boundary');
     });
+
+    it('T1.31: floating reader menu includes Extract Chinese (STV) toggle synced with background', () => {
+        const sentMessages = [];
+        const origSendMessage = globalThis.chrome.runtime.sendMessage;
+        globalThis.chrome.runtime.sendMessage = (msg, cb) => {
+            sentMessages.push(msg);
+            if (msg?.action === 'get_extract_chinese_attr' && typeof cb === 'function') {
+                cb({ ok: true, value: true });
+                return;
+            }
+            if (typeof cb === 'function') cb({ ok: true });
+        };
+
+        try {
+            const { shadow } = ReaderUI.init();
+            const chk = shadow.getElementById('chk-extract-chinese');
+            assert.ok(chk, '#chk-extract-chinese checkbox must exist in reader menu');
+            assert.strictEqual(chk.checked, true, 'Checkbox defaults to checked');
+
+            chk.checked = false;
+            chk.dispatchEvent({ type: 'change', target: chk });
+
+            const setMsg = sentMessages.find((m) => m && m.action === 'set_extract_chinese_attr');
+            assert.ok(setMsg, 'Toggling checkbox must send set_extract_chinese_attr message');
+            assert.strictEqual(setMsg.value, false);
+        } finally {
+            globalThis.chrome.runtime.sendMessage = origSendMessage;
+        }
+    });
 });
