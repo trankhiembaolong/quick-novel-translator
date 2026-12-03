@@ -23,15 +23,41 @@ function STV_decodeHtmlEntitiesFallback(str) {
         });
 }
 
+const STV_CJK_CHAR_RE = /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/;
+
+function STV_isChineseTokenElement(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if ((node.tagName || '').toUpperCase() !== 'I') return false;
+    if (typeof node.getAttribute !== 'function') return false;
+    const tAttr = node.getAttribute('t');
+    if (!tAttr || !tAttr.trim()) return false;
+    return STV_CJK_CHAR_RE.test(tAttr) ||
+        node.getAttribute('h') !== null ||
+        node.getAttribute('v') !== null ||
+        node.getAttribute('p') !== null;
+}
+
+function STV_normalizeChineseExtractedLine(line) {
+    return String(line || '')
+        .replace(/[ \t]+/g, ' ')
+        .replace(/([\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF]) (?=[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\u3000-\u303F\uFF00-\uFFEF])/g, '$1')
+        .replace(/([\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]) ([,.;:!?，。；：！？、》」』】）\]])/g, '$1$2')
+        .replace(/([《「『【（\[]) ([\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF])/g, '$1$2')
+        .trim();
+}
+
 // Helper: Lọc HTML thành dòng text an toàn (không dùng innerHTML lên DOM thật, chống DOM XSS)
-window.STV_convertHtmlToTextChunks = function(htmlString) {
+window.STV_convertHtmlToTextChunks = function(htmlString, options = {}) {
     const BLOCK_TAGS = new Set([
         'P', 'DIV', 'LI', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
         'BLOCKQUOTE', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'TR', 'PRE'
     ]);
     const IGNORED_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'IFRAME', 'OBJECT', 'EMBED', 'TEMPLATE']);
+    const extractChineseAttr = !options || options.extractChineseAttr !== false;
 
     let rawText = '';
+    let hasStvChineseTokens = false;
+    let hasChineseTokens = false;
     const input = String(htmlString || '');
 
     if (typeof DOMParser !== 'undefined') {
@@ -40,10 +66,21 @@ window.STV_convertHtmlToTextChunks = function(htmlString) {
             const doc = parser.parseFromString(input, 'text/html');
             const root = doc && doc.body;
             if (root) {
+                if (typeof root.querySelectorAll === 'function') {
+                    const iNodes = root.querySelectorAll('i');
+                    for (let idx = 0; idx < iNodes.length; idx++) {
+                        if (STV_isChineseTokenElement(iNodes[idx])) {
+                            hasStvChineseTokens = true;
+                            break;
+                        }
+                    }
+                }
+                hasChineseTokens = extractChineseAttr && hasStvChineseTokens;
                 const walk = (node, out) => {
                     if (!node) return;
                     if (node.nodeType === 3) { // TEXT_NODE
-                        out.push(node.nodeValue || '');
+                        const val = node.nodeValue || '';
+                        out.push(hasStvChineseTokens ? String(val).replace(/\r?\n\s*/g, ' ') : val);
                         return;
                     }
                     if (node.nodeType !== 1) return; // ELEMENT_NODE
@@ -52,6 +89,10 @@ window.STV_convertHtmlToTextChunks = function(htmlString) {
                     if (node.classList && node.classList.contains('spinner-border')) return;
                     if (tag === 'BR') {
                         out.push('\n');
+                        return;
+                    }
+                    if (hasChineseTokens && STV_isChineseTokenElement(node)) {
+                        out.push(node.getAttribute('t'));
                         return;
                     }
                     const isBlock = BLOCK_TAGS.has(tag);
@@ -83,12 +124,18 @@ window.STV_convertHtmlToTextChunks = function(htmlString) {
 
     // Cắt thành mảng các dòng
     let lines = normalized.split('\n').map(line => line.trim()).filter(line => line.length > 0);
+    if (hasChineseTokens) {
+        lines = lines.map(STV_normalizeChineseExtractedLine).filter(line => line.length > 0);
+    } else if (hasStvChineseTokens) {
+        lines = lines.map(line => line.replace(/[ \t]+/g, ' ').trim()).filter(line => line.length > 0);
+    }
 
     // Lọc bỏ rác hệ thống thông báo bảo vệ nội dung ở đầu truyện
     while (lines.length > 0) {
         let first = lines[0];
         if (first.includes('@Bạn đang đọc bản lưu trong hệ thống') ||
-            first.includes('Bạn đang xem văn bản gốc chưa dịch')) {
+            first.includes('Bạn đang xem văn bản gốc chưa dịch') ||
+            first.toLowerCase().includes('không hỗ trợ xem văn bản gốc')) {
             lines.shift();
         } else {
             break;
@@ -148,6 +195,7 @@ function STV_getMeaningfulTextLength(cleanText) {
     const stripped = String(cleanText)
         .replace(/@?bạn đang đọc bản lưu trong hệ thống\.?/gi, '')
         .replace(/bạn đang xem văn bản gốc chưa dịch[^.\n]*\.?/gi, '')
+        .replace(/vì vấn đề nội dung,?\s*nguồn này không hỗ trợ xem văn bản gốc\.?/gi, '')
         .replace(/đọc trên web để có chất lượng dịch cao[^.\n]*\.?/gi, '')
         .trim();
     if (!stripped) return 0;
@@ -447,11 +495,11 @@ window.STV_findNextChapterUrl = function (doc = document, baseUrl = window.locat
     return STV_inspectNextChapterLinks(doc, baseUrl).nextUrl;
 };
 
-function STV_extractChunksFromElement(box) {
+function STV_extractChunksFromElement(box, options = {}) {
     if (!box) return [];
     const clone = box.cloneNode(true);
     clone.querySelectorAll('script, style, noscript, iframe, .spinner-border').forEach((n) => n.remove());
-    return window.STV_convertHtmlToTextChunks(clone.innerHTML);
+    return window.STV_convertHtmlToTextChunks(clone.innerHTML, options);
 }
 
 function STV_extractFromDocument(doc, pageUrl, savedSelector = '', options = {}) {
@@ -472,7 +520,9 @@ function STV_extractFromDocument(doc, pageUrl, savedSelector = '', options = {})
             captchaKind: captcha.kind || ''
         };
     }
-    const chunks = STV_extractChunksFromElement(box);
+    const chunks = STV_extractChunksFromElement(box, {
+        extractChineseAttr: !options || options.extractChineseAttr !== false
+    });
     if (Array.isArray(chunks) && chunks.length > 0) {
         return { ok: true, chunks, nextUrl, pendingNextUrl, captchaRequired: false, captchaKind: '' };
     }
@@ -493,18 +543,21 @@ function STV_extractFromDocument(doc, pageUrl, savedSelector = '', options = {})
 window.STV_extractFromDocument = STV_extractFromDocument;
 
 // Trích xuất nội dung chương từ chuỗi HTML thô (dùng cho preload ngầm chương sau)
-window.STV_extractFromHtml = function (htmlString, pageUrl, savedSelector = '') {
+window.STV_extractFromHtml = function (htmlString, pageUrl, savedSelector = '', options = {}) {
     try {
         const parser = new DOMParser();
         const doc = parser.parseFromString(htmlString || '', 'text/html');
-        return STV_extractFromDocument(doc, pageUrl, savedSelector, { isStaticHtml: true });
+        return STV_extractFromDocument(doc, pageUrl, savedSelector, {
+            isStaticHtml: true,
+            extractChineseAttr: !options || options.extractChineseAttr !== false
+        });
     } catch (err) {
         return { ok: false, chunks: null, nextUrl: null, error: err.message };
     }
 };
 
 // Trích xuất nội dung chương cho các site tải bằng AJAX (như STV) qua iframe ẩn cùng origin
-window.STV_extractFromUrlViaIframe = function (targetUrl, savedSelector = '', timeoutMs = 12000) {
+window.STV_extractFromUrlViaIframe = function (targetUrl, savedSelector = '', timeoutMs = 12000, options = {}) {
     return new Promise((resolve) => {
         let settled = false;
         let pollTimer = null;
@@ -560,7 +613,10 @@ window.STV_extractFromUrlViaIframe = function (targetUrl, savedSelector = '', ti
                         iWin.confirm = () => false;
                     } catch {}
                 }
-                const res = STV_extractFromDocument(iDoc, targetUrl, savedSelector, { isStaticHtml: false });
+                const res = STV_extractFromDocument(iDoc, targetUrl, savedSelector, {
+                    isStaticHtml: false,
+                    extractChineseAttr: !options || options.extractChineseAttr !== false
+                });
                 if (res.ok) {
                     captchaConfirmCount = 0;
                     if (res.nextUrl) {
@@ -697,7 +753,7 @@ window.STV_waitForContentReady = function (savedSelector = '', timeoutMs = 8000)
 };
 
 // 2. Khởi Dựng Toàn Cục
-window.STV_extractChapterTextChunks = async function (savedSelectorArg = '') {
+window.STV_extractChapterTextChunks = async function (savedSelectorArg = '', options = {}) {
     try {
         let contentBox = null;
         const hostname = window.location.hostname;
@@ -738,7 +794,9 @@ window.STV_extractChapterTextChunks = async function (savedSelectorArg = '') {
             window.STV_activeContentBox = contentBox;
 
             // Xử lý text đồng bộ với luồng preload (loại bỏ script, style, spinner...)
-            return STV_extractChunksFromElement(contentBox);
+            return STV_extractChunksFromElement(contentBox, {
+                extractChineseAttr: !options || options.extractChineseAttr !== false
+            });
         }
 
         return null;

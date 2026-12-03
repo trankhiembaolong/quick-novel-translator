@@ -15,6 +15,7 @@
         endpoint: 'https://openrouter.ai/api/v1/chat/completions',
         apikey: '',
         model: 'stepfun/step-3.5-flash',
+        reasoningEffort: 'off',
         shortcut: 'Ctrl+Q',
         prompt: '',
         fontFamily: 'Be Vietnam Pro',
@@ -43,6 +44,7 @@
         ttsIconMode: 'auto',
         ttsIconStyle: 'tagged',
         stvDebugLog: false,
+        extractChineseAttr: true,
         stv_theme: 'dark'
     };
 
@@ -57,6 +59,12 @@
         const val = String(raw || '').trim().toLowerCase();
         if (val === 'gentle' || val === 'fast') return val;
         return DEFAULT_SETTINGS.ttsExportFetchPace;
+    }
+
+    function normalizeReasoningEffort(raw) {
+        const val = String(raw || '').trim().toLowerCase();
+        if (val === 'low' || val === 'medium' || val === 'high') return val;
+        return 'off';
     }
 
     const COLAB_NOTEBOOK_URL = 'https://colab.research.google.com/github/trankhiembaolong/quick-novel-translator/blob/main/colab/VieNeu_Colab_GPU.ipynb';
@@ -476,6 +484,9 @@
         $('api-endpoint').value = cfg.endpoint || DEFAULT_SETTINGS.endpoint;
         $('api-key').value = cfg.apikey || '';
         $('api-model').value = cfg.model || DEFAULT_SETTINGS.model;
+        if ($('api-reasoning-effort')) {
+            $('api-reasoning-effort').value = normalizeReasoningEffort(cfg.reasoningEffort);
+        }
         $('api-shortcut').value = cfg.shortcut || DEFAULT_SETTINGS.shortcut;
         $('api-prompt').value = cfg.prompt || '';
         $('api-fontfamily').value = cfg.fontFamily || DEFAULT_SETTINGS.fontFamily;
@@ -511,6 +522,7 @@
         $('tts-icon-mode').value = ['auto', 'local', 'off'].includes(cfg.ttsIconMode) ? cfg.ttsIconMode : DEFAULT_SETTINGS.ttsIconMode;
         $('tts-icon-style').value = cfg.ttsIconStyle === 'natural' ? 'natural' : DEFAULT_SETTINGS.ttsIconStyle;
         $('settings-debug-log').checked = !!cfg.stvDebugLog;
+        $('settings-extract-chinese-attr').checked = cfg.extractChineseAttr !== false;
 
         toggleVieNeuCard(activeEngine);
         toggleColabPanel(dlSource);
@@ -660,6 +672,7 @@
                 endpoint: $('api-endpoint').value.trim(),
                 apikey: apiKeyVal,
                 model: modelVal,
+                reasoningEffort: normalizeReasoningEffort($('api-reasoning-effort')?.value),
                 shortcut: $('api-shortcut').value.trim() || DEFAULT_SETTINGS.shortcut,
                 prompt: $('api-prompt').value,
                 fontFamily: $('api-fontfamily').value.trim() || DEFAULT_SETTINGS.fontFamily,
@@ -690,7 +703,8 @@
                 ttsExportFetchPace: normalizeExportFetchPace($('tts-export-fetch-pace')?.value),
                 ttsIconMode: $('tts-icon-mode').value || DEFAULT_SETTINGS.ttsIconMode,
                 ttsIconStyle: $('tts-icon-style').value || DEFAULT_SETTINGS.ttsIconStyle,
-                stvDebugLog: $('settings-debug-log').checked
+                stvDebugLog: $('settings-debug-log').checked,
+                extractChineseAttr: $('settings-extract-chinese-attr').checked
             };
 
             await chrome.storage.local.set(payload);
@@ -3477,7 +3491,7 @@
                     renderApiEndpointPermissionUI();
                 });
         });
-        ['tts-ws-fallback', 'tts-autoplay', 'tts-autonext', 'tts-icon-mode', 'tts-icon-style', 'settings-debug-log'].forEach((id) => {
+        ['tts-ws-fallback', 'tts-autoplay', 'tts-autonext', 'tts-icon-mode', 'tts-icon-style', 'settings-debug-log', 'settings-extract-chinese-attr'].forEach((id) => {
             const ctrl = $(id);
             if (ctrl) ctrl.addEventListener('change', () => { void saveAllSettings(); });
         });

@@ -349,6 +349,15 @@
                         <input type="text" id="api-model" placeholder="stepfun/step-3.5-flash">
                     </div>
                     <div class="field">
+                        <label class="field-label" for="api-reasoning-effort" data-i18n="settings_reasoning_label">Mức suy luận (Reasoning)</label>
+                        <select id="api-reasoning-effort">
+                            <option value="off" data-i18n="settings_reasoning_off">Tắt (Mặc định · Nhanh, tiết kiệm token)</option>
+                            <option value="low" data-i18n="settings_reasoning_low">Thấp (Low · Cân bằng)</option>
+                            <option value="medium" data-i18n="settings_reasoning_medium">Trung bình (Medium)</option>
+                            <option value="high" data-i18n="settings_reasoning_high">Cao (High · Chậm, tốn nhiều token)</option>
+                        </select>
+                    </div>
+                    <div class="field">
                         <label class="field-label" for="api-shortcut" data-i18n="settings_shortcut_label">Phím tắt</label>
                         <input type="text" id="api-shortcut" readonly placeholder="Alt+T">
                     </div>
@@ -356,6 +365,10 @@
                         <label class="field-label" for="api-prompt" data-i18n="settings_prompt_label">System Prompt</label>
                         <textarea id="api-prompt"></textarea>
                     </div>
+                    <label class="checkbox-row">
+                        <input type="checkbox" id="settings-extract-chinese-attr" checked>
+                        <span data-i18n="settings_extract_chinese_attr">Tự động trích xuất chữ Trung gốc từ thẻ &lt;i t=&quot;...&quot;&gt; (STV)</span>
+                    </label>
                 </div>
             </details>
 

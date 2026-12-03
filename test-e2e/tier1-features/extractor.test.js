@@ -202,4 +202,87 @@ describe('Feature 2: Safe Extraction & DOM XSS Remediation', () => {
         assert.strictEqual(loadedRes.ok, true);
         assert.strictEqual(loadedRes.captchaRequired, false);
     });
+
+    it('T1.12d: extracts original Chinese from STV <i t="..."> tags by default and supports extractChineseAttr: false', () => {
+        const stvHtml = `
+            <div id="content-container" class="container">
+                <div id="cld-1050460263-925357978" class="contentbox">
+                    <br>
+                    Vì vấn đề nội dung, nguồn này không hỗ trợ xem văn bản gốc.
+                    <br><br>
+                    <i h="oanh" t="轰" v="oanh/ầm" p="v" id="ran0" style="color: inherit;">Oanh</i>!
+                    <br><br>
+                    <i h="vô biên" t="无边" v="vô biên/khôn cùng/vô biên/không giới hạn/không ranh giới" p="d" id="ran1" style="color: inherit;">Vô biên</i>
+                    <i h="thương hải" t="沧海" v="biển cả/biển biếc/biển xanh/biển thẳm/thương hải" p="ns" id="ran2" style="color: inherit;">biển cả</i>
+                    <i h="phiên dũng trứ" t="翻涌着" v="cuồn cuộn" p="v" id="ran3">cuồn cuộn</i>
+                    <i h="hôi sắc" t="灰色" v="màu xám/hôi sắc/màu tro/thất vọng/thối chí/xám lỵm/thái độ lạnh nhạt/màu xám tro" p="n" id="ran4" style="color: red;">màu xám</i>
+                    <i h="lãng đào" t="浪涛" v="sóng lớn/sóng biển" p="n" id="ran5">sóng lớn</i>,
+                    <i h="chàng hướng" t="撞向" v="vọt tới/đánh về phía/va về phía" p="v" id="ran6">vọt tới</i>
+                    「<i h="kính nguyệt" t="镜月" v="Kính Nguyệt/kính nguyệt" p="ng" id="ran7" style="color: inherit;">Kính Nguyệt</i>」
+                    <i h="đảo" t="岛" v="đảo" p="n" id="ran8">đảo</i>
+                    <i h="tiều thạch" t="礁石" v="đá ngầm/Đá Ngầm" p="n" id="ran9">đá ngầm</i>.
+                    <br><br>
+                    <i h="đảo tự thượng" t="岛屿上" v="trên hòn đảo/trên đảo" p="n" id="ran10">Trên hòn đảo</i>,
+                    <i h="nhất quần" t="一群" v="một đám" p="m" id="ran11">một đám</i>
+                    <i h="hải âu" t="海鸥" v="hải âu/chim hải âu" p="n" id="ran12">hải âu</i>
+                    <i h="triển khai" t="展开" v="bày ra/tiến hành/triển khai/mở rộng/phát động/mở ra" p="v" id="ran13">bày ra</i>
+                    <i h="thanh sắc" t="青色" v="thanh sắc/màu xanh" p="n" id="ran14">thanh sắc</i>
+                    <i h="song dực" t="双翼" v="hai cánh" p="n" id="ran15">hai cánh</i>,
+                    <i h="cảng khẩu" t="港口" v="bến cảng" p="n" id="ran16">bến cảng</i>
+                    <i h="đình bạc" t="停泊着" v="dừng lại" p="v" id="ran17">dừng lại</i>
+                    <i h="chiến thuyền" t="战船" v="chiến thuyền" p="n" id="ran18">chiến thuyền</i>.
+                </div>
+            </div>
+        `;
+
+        const chineseRaw = STV_convertHtmlToTextChunks(stvHtml);
+        const chineseLines = chineseRaw.map(s => s.trim()).filter(Boolean);
+        assert.deepStrictEqual(chineseLines, [
+            '轰!',
+            '无边沧海翻涌着灰色浪涛, 撞向「镜月」岛礁石.',
+            '岛屿上, 一群海鸥展开青色双翼, 港口停泊着战船.'
+        ]);
+
+        const visibleRaw = STV_convertHtmlToTextChunks(stvHtml, { extractChineseAttr: false });
+        const visibleLines = visibleRaw.map(s => s.trim()).filter(Boolean);
+        assert.ok(visibleLines.length >= 3);
+        assert.ok(visibleLines[0].includes('Oanh'));
+        assert.ok(visibleLines.some(l => l.includes('Vô biên') && l.includes('biển cả')));
+        assert.ok(!visibleLines.some(l => /[\u4E00-\u9FFF]/.test(l)));
+
+        const fromHtmlDefault = window.STV_extractFromHtml(stvHtml, 'https://truyen.test/truyen/qidian/1/1050460263/925357978/');
+        assert.strictEqual(fromHtmlDefault.ok, true);
+        assert.deepStrictEqual(
+            fromHtmlDefault.chunks.map(s => s.trim()).filter(Boolean),
+            [
+                '轰!',
+                '无边沧海翻涌着灰色浪涛, 撞向「镜月」岛礁石.',
+                '岛屿上, 一群海鸥展开青色双翼, 港口停泊着战船.'
+            ]
+        );
+
+        const fromHtmlVisible = window.STV_extractFromHtml(
+            stvHtml,
+            'https://truyen.test/truyen/qidian/1/1050460263/925357978/',
+            '',
+            { extractChineseAttr: false }
+        );
+        assert.strictEqual(fromHtmlVisible.ok, true);
+        assert.ok(!fromHtmlVisible.chunks.some(l => /[\u4E00-\u9FFF]/.test(l)));
+    });
+
+    it('T1.12e: preserves standard <i> italic tags without STV Chinese attributes', () => {
+        const html = `
+            <div id="chapter-content">
+                <p>Hắn khẽ nói: <i>Thật kỳ lạ</i> rồi quay đi.</p>
+                <p>Một thẻ <i title="ghi chú tiếng Việt">in nghiêng thường</i> không bị thay thế.</p>
+            </div>
+        `;
+        const raw = STV_convertHtmlToTextChunks(html);
+        const lines = raw.map(s => s.trim()).filter(Boolean);
+        assert.deepStrictEqual(lines, [
+            'Hắn khẽ nói: Thật kỳ lạ rồi quay đi.',
+            'Một thẻ in nghiêng thường không bị thay thế.'
+        ]);
+    });
 });

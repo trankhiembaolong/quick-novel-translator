@@ -1514,7 +1514,7 @@
         let extractedChunks = null;
 
         if (!contentBox && typeof global.STV_extractChapterTextChunks === 'function') {
-            extractedChunks = await global.STV_extractChapterTextChunks();
+            extractedChunks = await global.STV_extractChapterTextChunks('', { extractChineseAttr: false });
             contentBox = global.STV_activeContentBox || null;
         }
 
@@ -1529,7 +1529,7 @@
 
             // Nếu vùng truyện dùng <br> / text thô: tách dòng từ extractor hoặc innerText
             if (!extractedChunks && typeof global.STV_convertHtmlToTextChunks === 'function') {
-                extractedChunks = global.STV_convertHtmlToTextChunks(contentBox.innerHTML);
+                extractedChunks = global.STV_convertHtmlToTextChunks(contentBox.innerHTML, { extractChineseAttr: false });
             }
             const rawLines = extractedChunks || (contentBox.innerText || '').split('\n');
             for (const line of rawLines) {

@@ -7,6 +7,8 @@ const DEFAULT_VIENEU_URL = 'http://127.0.0.1:8000';
 const DEFAULT_ENDPOINT = 'https://openrouter.ai/api/v1/chat/completions';
 const DEFAULT_MODEL = 'stepfun/step-3.5-flash';
 const DEFAULT_PROMPT = 'Dịch toàn bộ nội dung sau sang tiếng Việt chuẩn, mượt mà, tự nhiên theo văn phong tiểu thuyết. Giữ nguyên định dạng xuống dòng.';
+const DEFAULT_REASONING_EFFORT = 'off';
+const DEFAULT_TRANSLATION_MAX_TOKENS = 16384;
 const TTS_ICON_CACHE_KEY = 'stv_tts_icon_cache';
 const TTS_CUSTOM_ICONS_KEY = 'stv_tts_custom_icons';
 const TTS_ICON_CACHE_MAX = 500;
@@ -801,16 +803,16 @@ async function savePreExtractedGlossaryTerms(newTerms, skippedTerms = [], active
     });
 }
 
-async function extractChunksFromPreloadedHtml(tabId, html, targetUrl, savedSelector) {
+async function extractChunksFromPreloadedHtml(tabId, html, targetUrl, savedSelector, extractOptions = {}) {
     const runOnce = () => chrome.scripting.executeScript({
         target: { tabId },
-        func: (htmlStr, pageUrl, sel) => {
+        func: (htmlStr, pageUrl, sel, opts) => {
             if (typeof window.STV_extractFromHtml !== 'function') {
                 return { missingExtractor: true };
             }
-            return window.STV_extractFromHtml(htmlStr, pageUrl, sel);
+            return window.STV_extractFromHtml(htmlStr, pageUrl, sel, opts);
         },
-        args: [html, targetUrl, savedSelector]
+        args: [html, targetUrl, savedSelector, extractOptions]
     });
 
     let res = await runOnce();
@@ -846,16 +848,16 @@ function isSameOriginUrl(urlA, urlB) {
     }
 }
 
-async function extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, timeoutMs = 12000) {
+async function extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, timeoutMs = 12000, extractOptions = {}) {
     const runOnce = () => chrome.scripting.executeScript({
         target: { tabId },
-        func: async (pageUrl, sel, timeout) => {
+        func: async (pageUrl, sel, timeout, opts) => {
             if (typeof window.STV_extractFromUrlViaIframe !== 'function') {
                 return { missingExtractor: true };
             }
-            return await window.STV_extractFromUrlViaIframe(pageUrl, sel, timeout);
+            return await window.STV_extractFromUrlViaIframe(pageUrl, sel, timeout, opts);
         },
-        args: [targetUrl, savedSelector, timeoutMs]
+        args: [targetUrl, savedSelector, timeoutMs, extractOptions]
     });
 
     let res = await runOnce();
@@ -872,15 +874,17 @@ async function extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, tim
 async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '', traceCtx = null) {
     const targetHost = getHostKeyFromUrl(targetUrl);
     const selectorKey = targetHost ? `stv_selector_${targetHost}` : '';
-    const selData = (selectorKey && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local)
-        ? await chrome.storage.local.get([selectorKey])
+    const keysToGet = selectorKey ? [selectorKey, 'extractChineseAttr'] : ['extractChineseAttr'];
+    const selData = (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local)
+        ? await chrome.storage.local.get(keysToGet)
         : {};
     const savedSelector = selectorKey ? (selData?.[selectorKey] || '') : '';
+    const extractOptions = { extractChineseAttr: selData?.extractChineseAttr !== false };
 
     // Fast path for known AJAX-only hosts (like STV) on same-origin tabs: skip redundant HTML fetch
     if (targetHost && isAjaxOnlyHost(targetHost) && isSameOriginUrl(senderUrl, targetUrl)) {
         const tIframeFast = getPerfNow();
-        const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000);
+        const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000, extractOptions);
         if (traceCtx) {
             traceCtx.method = 'ajax_fast_iframe';
             traceCtx.iframeExtractMs = roundTraceMs(getPerfNow() - tIframeFast);
@@ -962,7 +966,7 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
     const html = decodeHtmlBuffer(buf, htmlRes.headers.get('content-type') || '');
 
     const tHtmlExt = getPerfNow();
-    let extracted = await extractChunksFromPreloadedHtml(tabId, html, targetUrl, savedSelector);
+    let extracted = await extractChunksFromPreloadedHtml(tabId, html, targetUrl, savedSelector, extractOptions);
     if (traceCtx) {
         traceCtx.htmlExtractMs = roundTraceMs(getPerfNow() - tHtmlExt);
         traceCtx.method = 'http_fetch';
@@ -979,7 +983,7 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
 
     if (!extracted || !extracted.ok || !Array.isArray(extracted.chunks) || extracted.chunks.length === 0) {
         const tIframeFb = getPerfNow();
-        const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000);
+        const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000, extractOptions);
         if (traceCtx) {
             traceCtx.method = 'http_plus_iframe_fallback';
             traceCtx.iframeExtractMs = roundTraceMs(getPerfNow() - tIframeFb);
@@ -999,7 +1003,7 @@ async function fetchAndExtractChapterRaw(tabId, targetUrl, signal, senderUrl = '
     } else if (!extracted.nextUrl && extracted.pendingNextUrl) {
         try {
             const tIframePending = getPerfNow();
-            const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000);
+            const iframeExtracted = await extractChunksViaHiddenIframe(tabId, targetUrl, savedSelector, 12000, extractOptions);
             if (traceCtx) {
                 traceCtx.method = 'http_plus_pending_next_iframe';
                 traceCtx.iframeExtractMs = roundTraceMs(getPerfNow() - tIframePending);
@@ -1078,14 +1082,21 @@ function isOpenRouterEndpoint(endpoint) {
     }
 }
 
-function getLlmReasoningCacheKey(endpoint, model) {
+function normalizeReasoningEffort(raw) {
+    const val = String(raw || '').trim().toLowerCase();
+    if (val === 'low' || val === 'medium' || val === 'high') return val;
+    return DEFAULT_REASONING_EFFORT;
+}
+
+function getLlmReasoningCacheKey(endpoint, model, desiredMode = 'off') {
     let origin = '';
     try {
         origin = new URL(String(endpoint || '').trim()).origin.toLowerCase();
     } catch {
         origin = String(endpoint || '').trim().toLowerCase();
     }
-    return `${origin}|${String(model || '').trim().toLowerCase()}`;
+    const modeKey = String(desiredMode || 'off').trim().toLowerCase();
+    return `${origin}|${String(model || '').trim().toLowerCase()}|${modeKey}`;
 }
 
 function setLlmReasoningCacheMode(key, mode) {
@@ -1098,7 +1109,7 @@ function setLlmReasoningCacheMode(key, mode) {
     }
 }
 
-function buildLlmChatRequestBody(endpoint, basePayload = {}, reasoningMode = 'disable') {
+function buildLlmChatRequestBody(endpoint, basePayload = {}, reasoningMode = 'off') {
     const body = { ...(basePayload || {}) };
     delete body.reasoning;
     delete body.reasoning_effort;
@@ -1108,11 +1119,11 @@ function buildLlmChatRequestBody(endpoint, basePayload = {}, reasoningMode = 'di
     }
 
     const isOpenRouter = isOpenRouterEndpoint(endpoint);
-    if (reasoningMode === 'low') {
+    if (reasoningMode === 'low' || reasoningMode === 'medium' || reasoningMode === 'high') {
         if (isOpenRouter) {
-            body.reasoning = { effort: 'low' };
+            body.reasoning = { effort: reasoningMode };
         } else {
-            body.reasoning_effort = 'low';
+            body.reasoning_effort = reasoningMode;
         }
         return body;
     }
@@ -1120,7 +1131,7 @@ function buildLlmChatRequestBody(endpoint, basePayload = {}, reasoningMode = 'di
     if (isOpenRouter) {
         body.reasoning = { enabled: false };
     } else {
-        body.reasoning_effort = 'medium';
+        body.reasoning_effort = 'none';
     }
     return body;
 }
@@ -1138,22 +1149,26 @@ function classifyReasoningRejection(errText) {
 }
 
 /**
- * Dispatch an OpenAI-compatible chat completion request (`reasoning.enabled = false` on OpenRouter,
- * `reasoning_effort = 'medium'` on non-OpenRouter endpoints) with automatic fallback (`-> low -> omit` / `-> omit`)
- * cached per `(origin, model)`.
+ * Dispatch an OpenAI-compatible chat completion request with configurable reasoning mode
+ * (`off` by default -> `reasoning.enabled = false` on OpenRouter, `reasoning_effort = 'none'` on
+ * non-OpenRouter endpoints) and automatic fallback (`-> low -> omit` / `-> omit`, plus `max_tokens` omit)
+ * cached per `(origin, model, desiredMode)`.
  */
 async function fetchLlmChatCompletion(endpoint, {
     headers = {},
     payload = {},
+    reasoningEffort = null,
     signal,
     timeoutMs = 0,
     retryRateLimit = false,
     onRateLimit = null,
     onMetrics = null
 } = {}) {
-    const cacheKey = getLlmReasoningCacheKey(endpoint, payload?.model);
-    let currentMode = llmReasoningModeCache.get(cacheKey) || 'disable';
+    const desiredMode = reasoningEffort != null ? normalizeReasoningEffort(reasoningEffort) : DEFAULT_REASONING_EFFORT;
+    const cacheKey = getLlmReasoningCacheKey(endpoint, payload?.model, desiredMode);
+    let currentMode = llmReasoningModeCache.get(cacheKey) || desiredMode;
     const initialMode = currentMode;
+    let omitMaxTokens = false;
     const profiler = getExportProfiler();
     const retryStats = { retries: 0, waitMs: 0 };
     let attempts = 0;
@@ -1165,8 +1180,8 @@ async function fetchLlmChatCompletion(endpoint, {
     const emitMetrics = (res) => {
         if (typeof onMetrics !== 'function') return;
         try {
-            const effectiveReasoning = currentMode === 'disable'
-                ? (isOpenRouterEndpoint(endpoint) ? 'disabled' : 'medium')
+            const effectiveReasoning = (currentMode === 'off' || currentMode === 'disable')
+                ? (isOpenRouterEndpoint(endpoint) ? 'disabled' : 'none')
                 : currentMode;
             onMetrics({
                 endpointOrigin: profiler ? profiler.sanitizeUrl(endpoint) : '',
@@ -1186,9 +1201,15 @@ async function fetchLlmChatCompletion(endpoint, {
         } catch {}
     };
 
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 4; attempt++) {
         attempts += 1;
-        const bodyStr = JSON.stringify(buildLlmChatRequestBody(endpoint, payload, currentMode));
+        const effectivePayload = omitMaxTokens && payload && typeof payload === 'object'
+            ? { ...payload }
+            : payload;
+        if (omitMaxTokens && effectivePayload && typeof effectivePayload === 'object') {
+            delete effectivePayload.max_tokens;
+        }
+        const bodyStr = JSON.stringify(buildLlmChatRequestBody(endpoint, effectivePayload, currentMode));
         lastReqBodyBytes = bodyStr.length;
         const reqInit = {
             method: 'POST',
@@ -1206,7 +1227,7 @@ async function fetchLlmChatCompletion(endpoint, {
         }
         lastTtfbMs = roundTraceMs(getPerfNow() - tAttemptStart);
 
-        if (res.ok || (res.status !== 400 && res.status !== 422) || currentMode === 'omit') {
+        if (res.ok || (res.status !== 400 && res.status !== 422)) {
             emitMetrics(res);
             return res;
         }
@@ -1215,6 +1236,24 @@ async function fetchLlmChatCompletion(endpoint, {
         try {
             errText = typeof res.clone === 'function' ? await res.clone().text() : '';
         } catch {}
+
+        if (
+            !omitMaxTokens &&
+            effectivePayload?.max_tokens != null &&
+            /max_tokens|max_completion_tokens/i.test(errText) &&
+            !/context length|prompt/i.test(errText)
+        ) {
+            fallbackCount += 1;
+            fallbackMs += lastTtfbMs;
+            omitMaxTokens = true;
+            continue;
+        }
+
+        if (currentMode === 'omit') {
+            emitMetrics(res);
+            return res;
+        }
+
         const rejection = classifyReasoningRejection(errText);
         if (!rejection) {
             emitMetrics(res);
@@ -1223,8 +1262,8 @@ async function fetchLlmChatCompletion(endpoint, {
 
         fallbackCount += 1;
         fallbackMs += lastTtfbMs;
-        const nextMode = currentMode === 'disable'
-            ? (rejection === 'low' ? 'low' : 'omit')
+        const nextMode = ((currentMode === 'off' || currentMode === 'disable') && rejection === 'low')
+            ? 'low'
             : 'omit';
         setLlmReasoningCacheMode(cacheKey, nextMode);
         currentMode = nextMode;
@@ -1401,6 +1440,10 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
                 return;
             }
 
+            if (!String(entry.fullText || '').trim() && reasoningChars > 0) {
+                throw new Error('API chỉ trả về reasoning/thinking token mà không có nội dung dịch (có thể đã chạm giới hạn max_tokens). Hãy giảm mức Reasoning trong Cài đặt.');
+            }
+
             entry.origChunks = rawChapter.origChunks;
             entry.nextNextUrl = rawChapter.nextUrl || null;
 
@@ -1427,7 +1470,7 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
             }
 
             const config = await chrome.storage.local.get([
-                'endpoint', 'apikey', 'model', 'prompt', 'stv_active_glossary_profile', 'stvDebugLog'
+                'endpoint', 'apikey', 'model', 'reasoningEffort', 'prompt', 'stv_active_glossary_profile', 'stvDebugLog'
             ]);
             const apikey = (config.apikey || '').trim();
             if (!apikey) {
@@ -1484,12 +1527,14 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
                 payload: {
                     model,
                     temperature: 0.5,
+                    max_tokens: DEFAULT_TRANSLATION_MAX_TOKENS,
                     stream: true,
                     messages: [
                         { role: 'system', content: finalSystemPrompt },
                         { role: 'user', content: userMessage }
                     ]
                 },
+                reasoningEffort: normalizeReasoningEffort(config.reasoningEffort),
                 signal: entry.abortController.signal,
                 retryRateLimit: true,
                 onRateLimit: () => {
@@ -1599,6 +1644,10 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
                 return;
             }
 
+            if (!String(entry.fullText || '').trim() && reasoningChars > 0) {
+                throw new Error('API chỉ trả về reasoning/thinking token mà không có nội dung dịch (có thể đã chạm giới hạn max_tokens). Hãy giảm mức Reasoning trong Cài đặt.');
+            }
+
             if (config.stvDebugLog) {
                 console.log("=== [Preload] KẾT QUẢ AI TRẢ VỀ ===\n\n", entry.fullText);
             }
@@ -1628,6 +1677,10 @@ function startPreloadWorker(tabId, targetUrl, mode = 'translate', options = {}) 
             if (entry.abortController.signal.aborted) {
                 if (span) span.end({ ...buildSpanExtra(), aborted: true });
                 return;
+            }
+
+            if (!String(entry.fullText || '').trim() && reasoningChars > 0) {
+                throw new Error('API chỉ trả về reasoning/thinking token mà không có nội dung dịch (có thể đã chạm giới hạn max_tokens). Hãy giảm mức Reasoning trong Cài đặt.');
             }
             entry.status = 'ready';
             const tSessionSave = getPerfNow();
@@ -3055,22 +3108,27 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
             const targetHost = getHostKeyFromUrl(resolvedUrl);
             const selectorKey = targetHost ? `stv_selector_${targetHost}` : '';
-            const selData = (selectorKey && typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local)
-                ? await chrome.storage.local.get([selectorKey])
+            const keysToGet = selectorKey ? [selectorKey, 'extractChineseAttr'] : ['extractChineseAttr'];
+            const selData = (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local)
+                ? await chrome.storage.local.get(keysToGet)
                 : {};
             const savedSelector = selectorKey ? (selData?.[selectorKey] || '') : '';
+            const extractChineseAttr = selData?.extractChineseAttr !== false;
 
             let payload = null;
             try {
                 const inspectInTab = () => chrome.scripting.executeScript({
                     target: { tabId: verifyTabId },
-                    func: (pageUrl, sel) => {
+                    func: (pageUrl, sel, extChinese) => {
                         if (typeof window.STV_extractFromDocument !== 'function') {
                             return { missingExtractor: true };
                         }
-                        return window.STV_extractFromDocument(document, pageUrl, sel, { isStaticHtml: false });
+                        return window.STV_extractFromDocument(document, pageUrl, sel, {
+                            isStaticHtml: false,
+                            extractChineseAttr: extChinese
+                        });
                     },
-                    args: [resolvedUrl, savedSelector]
+                    args: [resolvedUrl, savedSelector, extractChineseAttr]
                 });
                 let res = await inspectInTab();
                 payload = res && res[0] ? res[0].result : null;
@@ -3230,6 +3288,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                             { role: 'user', content: userMessage }
                         ]
                     },
+                    reasoningEffort: 'off',
                     signal: controller.signal,
                     onMetrics: (m) => { llmMetrics = m; }
                 });
@@ -3640,6 +3699,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                         { role: 'user', content: userMessage }
                     ]
                 },
+                reasoningEffort: 'off',
                 timeoutMs: 6000,
                 onMetrics: (m) => { llmMetrics = m; }
             });
@@ -3731,7 +3791,7 @@ async function handleRetranslateLine(request) {
 
     try {
         const config = await chrome.storage.local.get([
-            'endpoint', 'apikey', 'model', 'stv_active_glossary_profile'
+            'endpoint', 'apikey', 'model', 'reasoningEffort', 'stv_active_glossary_profile'
         ]);
         const apikey = (config.apikey || '').trim();
         if (!apikey) {
@@ -3775,11 +3835,13 @@ async function handleRetranslateLine(request) {
             payload: {
                 model,
                 temperature: 0.2,
+                max_tokens: DEFAULT_TRANSLATION_MAX_TOKENS,
                 messages: [
                     { role: 'system', content: singlePrompt },
                     { role: 'user', content: origText }
                 ]
-            }
+            },
+            reasoningEffort: normalizeReasoningEffort(config.reasoningEffort)
         });
 
         if (!response.ok) {
@@ -3910,7 +3972,7 @@ function handleStreamConnection(port) {
 
         try {
             const config = await chrome.storage.local.get([
-                'endpoint', 'apikey', 'model', 'prompt', 'stv_active_glossary_profile', 'stvDebugLog'
+                'endpoint', 'apikey', 'model', 'reasoningEffort', 'prompt', 'stv_active_glossary_profile', 'stvDebugLog'
             ]);
 
             const apikey = (config.apikey || '').trim();
@@ -4022,12 +4084,14 @@ function handleStreamConnection(port) {
                 payload: {
                     model,
                     temperature: msg.options?.temperature ?? 0.5,
+                    max_tokens: DEFAULT_TRANSLATION_MAX_TOKENS,
                     stream: true,
                     messages: [
                         { role: 'system', content: finalSystemPrompt },
                         { role: 'user', content: userMessage }
                     ]
                 },
+                reasoningEffort: normalizeReasoningEffort(config.reasoningEffort),
                 signal: controller.signal,
                 onMetrics: (m) => { llmMetrics = m; }
             });
@@ -4130,6 +4194,18 @@ function handleStreamConnection(port) {
             llmStreamMs = streamAnchor != null ? roundTraceMs(streamEndedAt - streamAnchor) : 0;
 
             if (!controller.signal.aborted) {
+                if (!String(accumulatedFullText || '').trim() && reasoningChars > 0) {
+                    const emptyReasoningErr = 'API chỉ trả về reasoning/thinking token mà không có nội dung dịch (có thể đã chạm giới hạn max_tokens). Hãy giảm mức Reasoning trong Cài đặt.';
+                    if (ch1Span) ch1Span.fail(emptyReasoningErr, buildCh1SpanExtra());
+                    safePortPost(port, {
+                        type: 'error',
+                        runId,
+                        error: emptyReasoningErr,
+                        code: 0
+                    });
+                    activeRuns.delete(runId);
+                    return;
+                }
                 // Tự động lưu glossary từ toàn bộ kết quả dịch hoàn tất trong Background (chỉ khi dịch cả chương)
                 if (!isRetranslate) {
                     const tGloss = getPerfNow();
@@ -5106,7 +5182,7 @@ async function runTranslationSequence(tabId, options = {}) {
     try {
         await notifyTab("Đang kiểm tra cấu hình...");
         const config = await chrome.storage.local.get([
-            'apikey', 'fontSize', 'fontFamily', 'lineHeight', 'ttsAutoPlay', 'stv_locale'
+            'apikey', 'fontSize', 'fontFamily', 'lineHeight', 'ttsAutoPlay', 'stv_locale', 'extractChineseAttr'
         ]);
         if (!config.apikey || config.apikey.trim() === '') {
             await notifyTab("Lỗi: Không có API Key!", 'error');
@@ -5129,12 +5205,14 @@ async function runTranslationSequence(tabId, options = {}) {
             args: [config.stv_locale || '']
         });
 
+        const extractOptions = { extractChineseAttr: config.extractChineseAttr !== false };
         const extractedHtmlChunks = await chrome.scripting.executeScript({
             target: { tabId: tabId },
-            func: async () => {
+            func: async (opts) => {
                 if (typeof window.STV_extractChapterTextChunks === 'undefined') return { error: "Không nạp được extractor" };
-                return await window.STV_extractChapterTextChunks();
-            }
+                return await window.STV_extractChapterTextChunks('', opts);
+            },
+            args: [extractOptions]
         });
 
         if (!extractedHtmlChunks || !extractedHtmlChunks[0]) {
@@ -5361,6 +5439,8 @@ globalThis.STV_TranslationBroker = {
     buildLlmChatRequestBody,
     fetchLlmChatCompletion,
     resetLlmReasoningModeCache,
+    normalizeReasoningEffort,
+    DEFAULT_TRANSLATION_MAX_TOKENS,
     fetchAndExtractChapterRaw,
     isAjaxOnlyHost,
     markAjaxOnlyHost,
